@@ -335,3 +335,40 @@ opt-in growth ceiling, absolute reserves, allocation cap and wait cap are
 unchanged. No manual pagefile change, automatic ceiling escalation, CPU
 filler or timed GPU test above the normal guard is introduced. The Windows
 ARM64 build and physical-device validation of this change remain pending.
+
+
+## v2.5: explicit high-commit spillover diagnostic
+
+The v2.4.2 run crossed the dedicated/shared boundary at about 89.67% commit.
+The 85% normal ceiling prevented collecting paired bandwidth measurements even
+though the allocation path was observed. This revision allows explicitly
+choosing --uma-commit-limit 86..92 only for nonzero device-spillover pressure
+without --uma-direct or --uma-grow-pagefile. The ordinary default remains 80,
+normal recommended ceiling 85. The separate pagefile-growth workflow continues
+to require 85 and uses its existing temporary 92% growth ceiling.
+
+```bat
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-spillover-v25-92.csv -b 128 -i 5 --uma-pressure-mib 65536 --uma-commit-limit 92
+```
+
+Do not add --uma-grow-pagefile for this diagnostic. A pagefile expansion is
+not required. Existing A/B allocation and release checks, ABBA order, paging
+telemetry and 64 GiB explicit pressure cap remain. Absolute free commit and
+physical RAM reserves remain 8 GiB each, CUDA free reserve 2 GiB; the most
+restrictive guard wins. The diagnostic slows pressure increments to at most
+256 MiB from 80% commit and 64 MiB from 88% commit. Add a pre-allocation
+accounting snapshot and recheck the budget before each pressure chunk. Stop
+on a large positive external accounting jump; paired measurements also check
+process and external-accounting drift before and after operations. Aggregate
+counters do not prove pointer residency or rule out all background activity.
+
+The diagnostic records the selected ceiling and distinguishes high-commit
+runs in the main CSV. Do not pool these with idle measurements without checking
+paging, GPU utilization, clocks, and other load. A projected 92% ceiling is
+not a guarantee that another process cannot exceed it between samples. High
+memory pressure may disrupt other applications or stall the system. Save work
+first, do not run during important work, and do not increase the ceiling if the
+benchmark stops. No pagefile/OS settings are changed, no processes are closed.
+No claim of a successful bandwidth measurement until hardware validation.
+Seven compile-time assertions cover the new ceiling policy; Windows ARM64
+build and execution are pending.

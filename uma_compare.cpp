@@ -42,6 +42,21 @@ constexpr U64 cudaReserve = 2 * GiB;
 // Space for verification scratch, driver overhead and the next measurement.
 constexpr U64 margin = 256 * MiB;
 constexpr unsigned growthCeilingPct = 92;
+constexpr unsigned normalCeilingPct = 85;
+constexpr unsigned spilloverDiagnosticCeilingPct = 92;
+constexpr bool validCommitCeiling(unsigned pct, U64 pressureMiB,
+                                  bool direct, bool growPagefile) {
+    if (pct < 60 || pct > spilloverDiagnosticCeilingPct) return false;
+    if (growPagefile) return !direct && pressureMiB != 0 && pct == normalCeilingPct;
+    return pct <= normalCeilingPct || (!direct && pressureMiB != 0);
+}
+static_assert(validCommitCeiling(80, 0, false, false));
+static_assert(validCommitCeiling(92, 65536, false, false));
+static_assert(!validCommitCeiling(93, 65536, false, false));
+static_assert(!validCommitCeiling(92, 0, false, false));
+static_assert(!validCommitCeiling(92, 0, true, false));
+static_assert(!validCommitCeiling(92, 65536, false, true));
+static_assert(validCommitCeiling(85, 65536, false, true));
 // Use hysteresis: a transient crossing of 90% was not enough in v2.4.
 // 91% target, 90.5% resume threshold, existing 92% hard ceiling.
 constexpr unsigned growthTargetBps = 9100;
@@ -780,10 +795,10 @@ MeasurementSegments measure(Recorder& log, const char* phase, U64 pressure, Prob
 
 int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressureMiB, std::uint32_t pct, bool direct, bool directTma, bool growPagefile) {
     // Hard caps: no default pressure; explicit user cap, small chunks and no policy escalation.
-    if (bufferMiB < 64 || bufferMiB > 1024 || pressureMiB > 65536 || pct < 60 || pct > 85 ||
+    if (bufferMiB < 64 || bufferMiB > 1024 || pressureMiB > 65536 || !validCommitCeiling(pct, pressureMiB, direct, growPagefile) ||
         gSettings.averageLoopCount < 1 || gSettings.averageLoopCount > 10 ||
         gSettings.loopCount < 1 || gSettings.loopCount > 32 || gSettings.skipVerification || gSettings.useMean) {
-        std::cerr << "UMA: buffer 64..1024 MiB; pressure 0..65536 MiB; commit 60..85%; samples 1..10; loops 1..32; verification and median required.\n";
+        std::cerr << "UMA: buffer 64..1024 MiB; pressure 0..65536 MiB; commit 60..85% normally, 86..92% only for explicit spillover pressure without pagefile-growth mode; samples 1..10; loops 1..32; verification and median required.\n";
         return 1;
     }
     if ((direct && (bufferMiB % 2 || pressureMiB != 0)) || (directTma && !direct)) {
@@ -830,6 +845,12 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
         Recorder log{csv, counters};
         log.attachTelemetry(dev);
         const auto preflight = systemMemory();
+        if (pct > normalCeilingPct) {
+            log.row("high_commit_diagnostic", 0, size, "", -1, -1,
+                "explicit_spillover_diagnostic;ceiling_pct=" + std::to_string(pct) +
+                ";commit_and_physical_reserve_mib=8192;cuda_reserve_mib=2048");
+            std::cerr << "WARNING: explicit high-commit spillover diagnostic; other applications may stall or fail allocations. No OS/pagefile settings changed.\n";
+        }
         const auto startSegments = log.row("preflight", 0, size, "", -1, -1,
             budgetDetails(preflight, 2*size + margin + 1664*MiB, pct));
         if (growPagefile) {
@@ -848,7 +869,7 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             const U64 required = target + warmupReserve + 2*size + margin;
             if (initialCommitBudget < required ||
                 !guard(preflight, warmupReserve + 2*size + margin, pct).empty()) {
-                std::cerr << "UMA v2.4.3: independent pagefile growth before warm-up.\n";
+                std::cerr << "UMA v2.5: independent pagefile growth before warm-up.\n";
                 const auto growth = growCommitCapacity(log, primary.ctx, pressureMiB*MiB);
                 if (!growth.grown) {
                     log.row(growth.spilloverEvidence ? "spillover_observed_bandwidth_not_measured" :
@@ -918,7 +939,7 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             return 0;
         }
         // Warm all device operations before any placement snapshot.
-        std::cerr << "UMA v2.4.3 GPU-exclusive spillover experiment.\n";
+        std::cerr << "UMA v2.5 GPU-exclusive spillover experiment.\n";
         int major = 0;
         checkCuda(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "COMPUTE_CAPABILITY_MAJOR");
         if (major < 9) throw std::runtime_error("Spillover TMA requires compute capability >= 9");
@@ -962,7 +983,9 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
         const U64 cudaBudget = subtract(subtract(initial.cudaFree, cudaReserve), measurementReserve);
         std::ostringstream plan;
         plan << "cap_mib=" << requested/MiB
-             << ";normal_commit_pct=" << pct << ";pressure_commit_pct=" << pressurePct
+             << ";normal_commit_pct=" << normalCeilingPct << ";measurement_commit_pct=" << pct
+             << ";pressure_commit_pct=" << pressurePct
+             << ";high_commit_diagnostic=" << (pct > normalCeilingPct ? 1 : 0)
              << ";pagefile_growth_opt_in=" << (growPagefile ? 1 : 0)
              << ";growth_target_bps=" << growthTargetBps
              << ";growth_resume_bps=" << growthResumeBps
@@ -985,6 +1008,14 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
                 step = gap > 8*GiB ? GiB : gap > 2*GiB ? 256*MiB : 64*MiB;
             }
             const auto memory = systemMemory();
+            // Narrow allocation increments near commit pressure, even if
+            // NVML's estimated dedicated boundary is still far away.
+            if (pct > normalCeilingPct) {
+                if (atLeastCommitBps(memory.commit, memory.limit, 8800))
+                    step = (std::min)(step, 64*MiB);
+                else if (atLeastCommitBps(memory.commit, memory.limit, 8000))
+                    step = (std::min)(step, 256*MiB);
+            }
             U64 chunk = (std::min)(step, requested-held);
             // Re-evaluate immediately before every chunk. Never bypass the
             // existing reserves or ceiling; reduce the step near a guard.
@@ -994,6 +1025,18 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
                 reason = guard(memory, chunk + measurementReserve, pressurePct);
             }
             if (!reason.empty()) { stop = reason + ";" + budgetDetails(memory, chunk + measurementReserve, pressurePct); break; }
+            // Detect a large external accounting jump before allocating again.
+            const auto beforeChunk = log.row("pressure_before_alloc", held, chunk);
+            if (externalGrowth(snapshot, beforeChunk)) {
+                log.row("external_gpu_accounting_jump", held, 0);
+                filler.clear();
+                a.reset();
+                log.row("spillover_not_observed", 0, 0, "", -1, -1, "external_gpu_accounting_jump_before_alloc");
+                return 2;
+            }
+            const auto freshMemory = systemMemory();
+            reason = guard(freshMemory, chunk + measurementReserve, pressurePct);
+            if (!reason.empty()) { stop = reason + ";" + budgetDetails(freshMemory, chunk + measurementReserve, pressurePct); break; }
             try { filler.push_back(std::make_unique<ProbeBuffer>(chunk, primary.ctx)); }
             catch (const std::exception& e) {
                 std::cerr << "Pressure allocation stopped: " << e.what() << '\n';
@@ -1001,9 +1044,9 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             }
             held += chunk;
             requireBudget(0, pressurePct);
-            auto now = log.row("pressure", held, 0);
+            auto now = log.row("pressure", held, chunk);
             requireBudget(0, pressurePct);
-            if (externalGrowth(snapshot, now)) {
+            if (externalGrowth(beforeChunk, now) || externalGrowth(snapshot, now)) {
                 log.row("external_gpu_accounting_jump", held, 0);
                 filler.clear();
                 a.reset();
@@ -1015,7 +1058,8 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
                 stop = "shared_growth_observed"; break;
             }
         }
-        // Stage 2, including pressure, retains the ordinary ceiling.
+        // Stage 2, including pressure, uses the explicitly selected ceiling.
+        // Growth-mode runs still require 85%; diagnostic-only runs may use 92%.
         auto beforeB = log.row("before_b", held, size, "", -1, -1, stop);
         auto reason = guard(systemMemory(), 2*size + margin, pct);
         if (!reason.empty()) {
@@ -1042,15 +1086,25 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
 
         // ABBA per metric; same GPU kernels, context and pressure.
         // Aggregate counter stability is necessary, not sufficient for residency.
-        bool consistent = stablePair(afterB, pairedAnchor, size);
+        bool consistent = stablePair(afterB, pairedAnchor, size) &&
+                          !externalGrowth(beforeB, pairedAnchor);
         for (int m = 0; m < 3 && consistent; ++m) {
             for (int k = 0; k < 4; ++k) {
                 bool isA = k == 0 || k == 3;
                 const char* phase = isA ? (k == 0 ? "a_paired_round_1" : "a_paired_round_2")
                                         : (k == 1 ? "b_paired_round_1" : "b_paired_round_2");
+                auto current = log.row("pair_preflight", held, size, "", -1, -1, phase);
+                if (!stablePair(pairedAnchor, current, size) || externalGrowth(pairedAnchor, current)) {
+                    consistent = false;
+                    log.row("pair_accounting_changed", held, size, "", -1, -1,
+                            "premeasurement_accounting_drift");
+                    break;
+                }
                 auto observed = measure(log, phase, held, isA ? *a : *b, scratch, pct, m);
                 if (!stablePair(pairedAnchor, observed.before, size) ||
-                    !stablePair(pairedAnchor, observed.after, size)) {
+                    !stablePair(pairedAnchor, observed.after, size) ||
+                    externalGrowth(pairedAnchor, observed.before) ||
+                    externalGrowth(pairedAnchor, observed.after)) {
                     consistent = false;
                     log.row("pair_accounting_changed", held, size, "", -1, -1, "aggregate_counter_drift");
                     break;
@@ -1058,7 +1112,8 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             }
         }
         auto beforeReleaseB = log.row("before_b_release", held, size);
-        consistent = consistent && stablePair(pairedAnchor, beforeReleaseB, size);
+        consistent = consistent && stablePair(pairedAnchor, beforeReleaseB, size) &&
+                     !externalGrowth(pairedAnchor, beforeReleaseB);
         b.reset();
         auto afterReleaseB = log.row("after_b_release", held, size);
         auto bRelease = evidence(afterReleaseB, beforeReleaseB, size);
@@ -1075,7 +1130,9 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             log.row("spillover_inconclusive", 0, 0, "", -1, -1, "pair_drift_or_release_mismatch");
             return 2;
         }
-        log.row("complete", 0, 0, "", -1, -1, "allocation_and_release_deltas_consistent_not_pointer_residency");
+        log.row("complete", 0, 0, "", -1, -1,
+            std::string("allocation_and_release_deltas_consistent_not_pointer_residency;measurement_commit_ceiling_pct=")
+            + std::to_string(pct) + ";high_commit_diagnostic=" + (pct > normalCeilingPct ? "1" : "0"));
         std::cerr << "UMA spillover experiment completed; aggregate evidence consistent with A dedicated / B shared, not proof of individual pointer residency. CSV: " << csvPath << '\n';
         return 0;
     } catch (const std::exception& e) {

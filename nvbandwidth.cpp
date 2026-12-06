@@ -932,7 +932,7 @@ int main(int argc, char **argv) {
         .help("Maximum additional CUDA allocation in MiB; default 0, requires --uma-compare")
         .default_value(std::uint64_t{0}).scan<'u', std::uint64_t>().store_into(umaPressureMiB);
     program.add_argument("--uma-commit-limit")
-        .help("Commit ceiling percent (60..85, default 80); requires --uma-compare")
+        .help("Commit ceiling percent (default 80; 60..85 normal, 86..92 explicit spillover pressure only, not direct or pagefile-growth); requires --uma-compare")
         .default_value(std::uint32_t{80}).scan<'u', std::uint32_t>().store_into(umaCommitLimit);
 #endif
 
