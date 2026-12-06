@@ -271,34 +271,47 @@ public:
 struct SystemMemory {
     U64 commit, limit, available, cudaFree;
 };
-SystemMemory systemMemory() {
+// Windows-only snapshot: no CUDA context or memory query is needed.
+SystemMemory hostMemory() {
     PERFORMANCE_INFORMATION p{};
     p.cb = sizeof(p);
     if (!GetPerformanceInfo(&p, sizeof(p))) throw std::runtime_error("GetPerformanceInfo failed");
+    return {U64(p.CommitTotal) * p.PageSize, U64(p.CommitLimit) * p.PageSize,
+            U64(p.PhysicalAvailable) * p.PageSize, 0};
+}
+SystemMemory systemMemory() {
+    auto state = hostMemory();
     size_t freeBytes = 0, totalBytes = 0;
     checkCuda(cuMemGetInfo(&freeBytes, &totalBytes), "cuMemGetInfo");
-    return {U64(p.CommitTotal) * p.PageSize, U64(p.CommitLimit) * p.PageSize,
-            U64(p.PhysicalAvailable) * p.PageSize, U64(freeBytes)};
+    state.cudaFree = U64(freeBytes);
+    return state;
 }
-std::string guard(const SystemMemory& s, U64 next, unsigned pct) {
+std::string hostGuard(const SystemMemory& s, U64 next, unsigned pct) {
     if (s.limit == 0 || s.commit > s.limit) return "invalid_commit";
     if (next > s.limit - s.commit ||
         (static_cast<long double>(s.commit) + next) * 100 > static_cast<long double>(s.limit) * pct)
         return "commit_ceiling";
     if (s.limit - s.commit < reserve || next > s.limit - s.commit - reserve) return "commit_reserve";
     if (s.available < reserve || next > s.available - reserve) return "physical_reserve";
+    return {};
+}
+std::string guard(const SystemMemory& s, U64 next, unsigned pct) {
+    auto reason = hostGuard(s, next, pct);
+    if (!reason.empty()) return reason;
     if (s.cudaFree < cudaReserve || next > s.cudaFree - cudaReserve) return "cuda_reserve";
     return {};
 }
-std::string budgetDetails(const SystemMemory& s, U64 next, unsigned pct) {
+std::string budgetDetails(const SystemMemory& s, U64 next, unsigned pct, bool haveCuda = true) {
     std::ostringstream out;
     out << std::fixed << std::setprecision(2)
         << "commit_gib=" << double(s.commit)/GiB << ";limit_gib=" << double(s.limit)/GiB
         << ";commit_pct=" << (s.limit ? double(s.commit)*100/s.limit : 0)
         << ";ceiling_pct=" << pct << ";available_gib=" << double(s.available)/GiB
-        << ";cuda_free_gib=" << double(s.cudaFree)/GiB << ";next_gib=" << double(next)/GiB
+        << ";next_gib=" << double(next)/GiB
         << ";commit_ceiling_gap_gib="
         << (static_cast<double>(s.limit)*pct/100 - double(s.commit) - double(next))/GiB;
+    if (haveCuda) out << ";cuda_free_gib=" << double(s.cudaFree)/GiB;
+    else out << ";cuda_free=not_queried";
     return out.str();
 }
 void requireBudget(U64 next, unsigned pct) {
@@ -355,7 +368,7 @@ class SegmentCounters {
         throw std::runtime_error("WDDM counter array changed during collection");
     }
 public:
-    explicit SegmentCounters(CUdevice dev) {
+    explicit SegmentCounters(CUdevice dev, bool adapterOnly = false) {
         char luid[8]{};
         unsigned int nodeMask = 0;
         checkCuda(cuDeviceGetLuid(luid, &nodeMask, dev), "cuDeviceGetLuid");
@@ -370,8 +383,10 @@ public:
         std::cerr << "WDDM process instance prefix: " << std::string(prefix_.begin(), prefix_.end()) << "*\n";
         checkPdh(PdhOpenQueryW(nullptr, 0, &query_), "PdhOpenQueryW");
         try {
-            checkPdh(PdhAddEnglishCounterW(query_, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &dedicated_), "Dedicated Usage");
-            checkPdh(PdhAddEnglishCounterW(query_, L"\\GPU Process Memory(*)\\Shared Usage", 0, &shared_), "Shared Usage");
+            if (!adapterOnly) {
+                checkPdh(PdhAddEnglishCounterW(query_, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &dedicated_), "Dedicated Usage");
+                checkPdh(PdhAddEnglishCounterW(query_, L"\\GPU Process Memory(*)\\Shared Usage", 0, &shared_), "Shared Usage");
+            }
             // Supplemental adapter counters; unavailable data must stay blank.
             if (PdhAddEnglishCounterW(query_, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &adapterDedicated_) != ERROR_SUCCESS)
                 adapterDedicated_ = nullptr;
@@ -381,6 +396,16 @@ public:
     }
     ~SegmentCounters() { if (query_) PdhCloseQuery(query_); }
     SegmentCounters(const SegmentCounters&) = delete;
+    // Optional aggregate adapter accounting before our PID has allocations.
+    // Unknown process counters are never reported as observed zeros.
+    Segments sampleAdapter() const {
+        Segments result{0, 0, {}, {}};
+        if (!adapterDedicated_ && !adapterShared_) return result;
+        if (PdhCollectQueryData(query_) != ERROR_SUCCESS) return result;
+        try { if (adapterDedicated_) result.adapterDedicated = value(adapterDedicated_, adapterPrefix_); } catch (...) {}
+        try { if (adapterShared_) result.adapterShared = value(adapterShared_, adapterPrefix_); } catch (...) {}
+        return result;
+    }
     Segments sample() const {
         // Retry provider startup / delayed instance creation, but never substitute zero for missing data.
         int valid = 0;
@@ -534,6 +559,27 @@ public:
         csv_ << "unix_ms,pid,commit_bytes,commit_limit_bytes,available_bytes,pagefile_size_bytes,pagefile_used_bytes,pages_input_per_s,pages_output_per_s,page_reads_per_s,page_writes_per_s,modified_page_list_bytes,pagefile_usage_pct,disk_read_bytes_per_s,disk_write_bytes_per_s,cpu_util_pct\n";
         csv_.flush();
         if (!csv_) throw std::runtime_error("Cannot write paging CSV header");
+        // Synchronous first snapshot, so immediate guard rejection cannot leave
+        // a header-only file. PDH rate fields are intentionally unavailable here.
+        PERFORMANCE_INFORMATION perf{};
+        perf.cb = sizeof(perf);
+        PageFiles pageFiles;
+        const bool havePerf = GetPerformanceInfo(&perf, sizeof(perf)) != FALSE;
+        const bool havePageFiles = EnumPageFilesW(accumulatePageFile, &pageFiles) != FALSE;
+        csv_ << unixMs() << ',' << GetCurrentProcessId() << ',';
+        if (havePerf) csv_ << U64(perf.CommitTotal) * perf.PageSize;
+        csv_ << ',';
+        if (havePerf) csv_ << U64(perf.CommitLimit) * perf.PageSize;
+        csv_ << ',';
+        if (havePerf) csv_ << U64(perf.PhysicalAvailable) * perf.PageSize;
+        csv_ << ',';
+        if (havePerf && havePageFiles) csv_ << pageFiles.sizePages * perf.PageSize;
+        csv_ << ',';
+        if (havePerf && havePageFiles) csv_ << pageFiles.usedPages * perf.PageSize;
+        for (int i = 0; i < 9; ++i) csv_ << ',';
+        csv_ << '\n';
+        csv_.flush();
+        if (!csv_) throw std::runtime_error("Cannot write initial paging snapshot");
         worker_ = std::thread([this] {
             try { collect(); }
             catch (const std::exception& e) { std::cerr << "Paging telemetry stopped: " << e.what() << '\n'; }
@@ -550,6 +596,83 @@ public:
     }
     PagingSampler(const PagingSampler&) = delete;
 };
+
+
+// No explicit CUDA allocation or kernel preload in this gate. CUDA driver
+// enumeration and NVML initialization have already occurred in main.
+constexpr int startupWaitSeconds = 180;
+constexpr int startupStableSamples = 3;
+bool waitForStartup(std::ofstream& csv, CUdevice dev, U64 required,
+                    unsigned pct, bool allowWait,
+                    std::chrono::steady_clock::time_point runStart) {
+    std::unique_ptr<SegmentCounters> adapter;
+    try { adapter = std::make_unique<SegmentCounters>(dev, true); }
+    catch (const std::exception& e) {
+        std::cerr << "Optional startup adapter telemetry unavailable: " << e.what() << '\n';
+    }
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(allowWait ? startupWaitSeconds : 0);
+    const auto initial = hostMemory();
+    const auto initialPagefile = pagefileSizeBytes();
+    int stable = 0, polls = 0;
+    for (;;) {
+        const auto seg = adapter ? adapter->sampleAdapter() : Segments{0, 0, {}, {}};
+        const auto state = hostMemory();
+        const auto pagefile = pagefileSizeBytes();
+        const auto reason = hostGuard(state, required, pct);
+        stable = reason.empty() ? stable+1 : 0;
+        const bool ready = stable >= (allowWait ? startupStableSamples : 1);
+        const bool timedOut = !ready && std::chrono::steady_clock::now() >= deadline;
+        const char* phase = ready ? "startup_ready" : timedOut ?
+            (allowWait ? "startup_wait_timeout" : "startup_guard_blocked") :
+            "startup_waiting";
+        std::ostringstream note;
+        note << budgetDetails(state, required, pct, false)
+             << ";reason=" << (reason.empty() ? "stabilizing" : reason)
+             << ";stable_samples=" << stable
+             << ";pagefile_size_mib=";
+        if (pagefile) note << *pagefile/MiB; else note << "unavailable";
+        if (initialPagefile && pagefile)
+            note << ";pagefile_growth_mib=" << (double(*pagefile)-double(*initialPagefile))/MiB;
+        note << ";commit_limit_growth_mib=" << (double(state.limit)-double(initial.limit))/MiB
+             << ";allocation_performed=0";
+        if (initialPagefile && pagefile && *pagefile > *initialPagefile && state.limit > initial.limit)
+            note << ";pagefile_growth_observed=1";
+        // Same 21-column main CSV. Leave PID segments, CUDA free and bandwidth
+        // blank because the benchmark hasn't allocated its test buffers.
+        std::vector<std::string> cells(21);
+        cells[0] = std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now()-runStart).count());
+        cells[1] = std::to_string(GetCurrentProcessId());
+        cells[2] = phase;
+        cells[3] = "0";
+        cells[4] = "0";
+        cells[10] = std::to_string(state.commit);
+        cells[11] = std::to_string(state.limit);
+        cells[12] = std::to_string(state.available);
+        cells[14] = csvField(note.str());
+        if (seg.adapterDedicated) cells[15] = std::to_string(*seg.adapterDedicated);
+        if (seg.adapterShared) cells[16] = std::to_string(*seg.adapterShared);
+        cells[20] = std::to_string(unixMs());
+        for (size_t i = 0; i < cells.size(); ++i) {
+            if (i) csv << ',';
+            csv << cells[i];
+        }
+        csv << '\n';
+        csv.flush();
+        if (!csv) throw std::runtime_error("Startup CSV write failed");
+        if (ready || timedOut || polls % 5 == 0) {
+            std::cerr << phase << " " << note.str();
+            if (seg.adapterDedicated) std::cerr << ";adapter_dedicated_gib=" << double(*seg.adapterDedicated)/GiB;
+            if (seg.adapterShared) std::cerr << ";adapter_shared_gib=" << double(*seg.adapterShared)/GiB;
+            std::cerr << '\n';
+        }
+        if (ready) return true;
+        if (timedOut) return false;
+        ++polls;
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+}
 
 struct Recorder {
     std::ofstream& csv;
@@ -793,7 +916,7 @@ MeasurementSegments measure(Recorder& log, const char* phase, U64 pressure, Prob
 }
 }
 
-int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressureMiB, std::uint32_t pct, bool direct, bool directTma, bool growPagefile) {
+int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressureMiB, std::uint32_t pct, bool direct, bool directTma, bool growPagefile, void (*prepareKernels)()) {
     // Hard caps: no default pressure; explicit user cap, small chunks and no policy escalation.
     if (bufferMiB < 64 || bufferMiB > 1024 || pressureMiB > 65536 || !validCommitCeiling(pct, pressureMiB, direct, growPagefile) ||
         gSettings.averageLoopCount < 1 || gSettings.averageLoopCount > 10 ||
@@ -834,15 +957,36 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
         checkCuda(cuDeviceGetName(name, sizeof(name), dev), "cuDeviceGetName");
         if (std::string(name).find("RTX Spark") == std::string::npos)
             throw std::runtime_error("Experimental mode is restricted to RTX Spark");
+        const auto runStart = std::chrono::steady_clock::now();
         PagingSampler paging(csvPath + ".paging.csv");
-        PrimaryContext primary(dev);
         const U64 size = bufferMiB * MiB;
+        const unsigned startupPct = growPagefile ? growthCeilingPct : pct;
+        const bool allowWait = growPagefile || pct > normalCeilingPct;
+        // Reserve the known warm-up/staging costs before the runtime loads
+        // kernels. Growth mode may start its separate untimed stage earlier.
+        const U64 startupRequired = growPagefile ? margin + 4*MiB :
+            2*size + margin + 1664*MiB + 4*MiB;
+        if (!waitForStartup(csv, dev, startupRequired, startupPct, allowWait, runStart)) {
+            std::cerr << "UMA startup blocked; no benchmark buffers allocated. CSV: " << csvPath << '\n';
+            return 2;
+        }
+        // Recheck Windows immediately before kernel loading; the full CUDA
+        // guard still runs after primary-context acquisition.
+        const auto beforePrepare = hostMemory();
+        const auto startupReason = hostGuard(beforePrepare, startupRequired, startupPct);
+        if (!startupReason.empty())
+            throw std::runtime_error("Startup changed before kernel preload: " + startupReason + ";" +
+                                     budgetDetails(beforePrepare, startupRequired, startupPct, false));
+        if (!prepareKernels) throw std::runtime_error("Missing kernel preparation callback");
+        prepareKernels();
+        PrimaryContext primary(dev);
         requireBudget((growPagefile ? margin : 2*size + margin) + 4*MiB,
                       growPagefile ? growthCeilingPct : pct);
         // Keep a tiny scratch/context allocation alive so process counters exist before A.
         ProbeBuffer scratch(4*MiB, primary.ctx);
         SegmentCounters counters(dev);
         Recorder log{csv, counters};
+        log.start = runStart;
         log.attachTelemetry(dev);
         const auto preflight = systemMemory();
         if (pct > normalCeilingPct) {
@@ -869,7 +1013,7 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             const U64 required = target + warmupReserve + 2*size + margin;
             if (initialCommitBudget < required ||
                 !guard(preflight, warmupReserve + 2*size + margin, pct).empty()) {
-                std::cerr << "UMA v2.5: independent pagefile growth before warm-up.\n";
+                std::cerr << "UMA v2.6: independent pagefile growth before warm-up.\n";
                 const auto growth = growCommitCapacity(log, primary.ctx, pressureMiB*MiB);
                 if (!growth.grown) {
                     log.row(growth.spilloverEvidence ? "spillover_observed_bandwidth_not_measured" :
@@ -939,7 +1083,7 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             return 0;
         }
         // Warm all device operations before any placement snapshot.
-        std::cerr << "UMA v2.5 GPU-exclusive spillover experiment.\n";
+        std::cerr << "UMA v2.6 GPU-exclusive spillover experiment.\n";
         int major = 0;
         checkCuda(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "COMPUTE_CAPABILITY_MAJOR");
         if (major < 9) throw std::runtime_error("Spillover TMA requires compute capability >= 9");

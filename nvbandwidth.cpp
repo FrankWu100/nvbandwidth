@@ -1299,6 +1299,19 @@ int main(int argc, char **argv) {
     }
 #endif
 
+#if defined(_WIN32) && !defined(MULTINODE)
+    // UMA has its own guarded initialization. Do not run the upstream
+    // cudaMalloc sanity check or preload kernels before its startup gate.
+    if (umaRequested) {
+        const int result = runUmaCompare(umaCsv, gSettings.bufferSizeMiB,
+                                         umaPressureMiB, umaCommitLimit, umaDirect, umaDirectTma, umaGrowPagefile,
+                                         []() { preloadKernels(deviceCount); });
+        for (auto testcase : testcases) delete testcase;
+        env->finalize();
+        return result;
+    }
+#endif
+
     // Early CUDA runtime sanity check - test if we can create contexts and allocate memory
     // This catches driver/runtime issues before they manifest as confusing errors later
 #ifdef MULTINODE
@@ -1338,15 +1351,6 @@ int main(int argc, char **argv) {
     // Some tests can create complex dependencies between devices and function loading requires a
     // device synchronization, so loading in the middle of a test can deadlock.
     preloadKernels(deviceCount);
-#if defined(_WIN32) && !defined(MULTINODE)
-    if (umaRequested) {
-        const int result = runUmaCompare(umaCsv, gSettings.bufferSizeMiB,
-                                         umaPressureMiB, umaCommitLimit, umaDirect, umaDirectTma, umaGrowPagefile);
-        for (auto testcase : testcases) delete testcase;
-        env->finalize();
-        return result;
-    }
-#endif
 
     if (testcasesToRun.size() == 0) {
         // run all testcases

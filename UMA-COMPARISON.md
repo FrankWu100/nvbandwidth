@@ -372,3 +372,46 @@ benchmark stops. No pagefile/OS settings are changed, no processes are closed.
 No claim of a successful bandwidth measurement until hardware validation.
 Seven compile-time assertions cover the new ceiling policy; Windows ARM64
 build and execution are pending.
+
+
+## v2.6: read-only startup gate with bounded automatic resume
+
+The v2.5 hardware run was blocked before the first benchmark buffer: commit
+162.18 GiB / 167.82 GiB (96.64%), less than the 8 GiB absolute commit reserve.
+A later operator snapshot confirmed that the system-managed pagefile grew
+from 102186 to 106383 MiB (+4197 MiB), while its used space decreased. The
+exact event responsible for growth is unknown; expansion is not page-out.
+
+UMA now enters a Windows-only startup gate before the upstream explicit
+cudaMalloc sanity check and kernel preload. Driver/device enumeration and
+NVML initialization still occur in main, so this does not promise zero
+internal driver overhead. The ordinary suite retains its existing startup.
+For explicit high-commit diagnostics (86..92%) and --uma-grow-pagefile, wait
+up to 180 seconds, polling about once per second. Require three consecutive
+passing Windows snapshots, including projected warm-up/staging budget and
+8 GiB physical/commit reserves (growth mode reserves its own small startup
+budget). Ordinary UMA runs perform a single check, not a wait. The CUDA free
+reserve is checked after kernel preload/context creation, before scratch
+allocation. If a guard fails during initialization or active measurement,
+abort and release rather than retrying with live pressure buffers.
+
+The main CSV records startup_waiting, startup_ready, startup_wait_timeout
+or startup_guard_blocked with host memory, actual pagefile size and changes,
+and optional adapter-wide WDDM counters. PID segments and CUDA free are blank
+before benchmark allocation, not zero. The separate paging CSV records a
+synchronous initial snapshot before its worker starts, including for immediate
+startup rejection; first rate counters may be blank. Both files share wall-clock
+unix_ms; main elapsed_ms includes startup wait. If the pagefile and Commit
+Limit both grow relative to startup, log the observed increase, without
+attributing the cause. Existing output-name collision behavior remains.
+
+No higher ceiling, OS setting changes, CPU filler, model shutdown, or forced
+pagefile resize. A run cannot force growth while waiting; it only observes
+natural expansion or falling commit. If neither makes enough room before the
+bounded timeout, return 2 without benchmark allocations. External processes
+can still change memory after a passing sample. High pressure remains risky.
+Build and Windows ARM64 hardware validation are pending.
+
+```bat
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-spillover-v26-92.csv -b 128 -i 5 --uma-pressure-mib 65536 --uma-commit-limit 92
+```
