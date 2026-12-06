@@ -303,3 +303,35 @@ and physical-device validation.
 ```bat
 build-arm64-uma\nvbandwidth.exe --uma-compare uma-spillover-v242-grow.csv -b 128 -i 5 --uma-pressure-mib 65536 --uma-commit-limit 85 --uma-grow-pagefile
 ```
+
+
+## v2.4.3: separate growth, allocation evidence, and bandwidth outcomes
+
+The v2.4.2 hardware run (PID 58108, N1X, 2026-12-06) observed the first
+shared-dominant 64 MiB device allocation at pressure 18688 MiB, following
+18624 MiB of dedicated-dominant pressure. Process shared usage increased
+by 64 MiB while dedicated increased by about 0.125 MiB; this pattern
+continued across 36 allocations for a net 2304 MiB of shared growth.
+The adapter dedicated counter plateaued around 61 GiB, below the nominal
+64000 MiB capacity. Releasing filler returned the process segment counters
+to the initial baseline. Aggregate counter evidence is strong but is not
+individual pointer-residency proof. Actual pagefile capacity remained
+102186 MiB; commit reached ~91.08%, stayed above 90.8% for ~31 seconds,
+and timed out. All 177 valid page-output/write rate samples were zero;
+pagefile usage fell, not rose. File-backed reads and unrelated disk traffic
+were present. GPU utilization during the waiting stage remained high due
+to an unisolated workload; no formal bandwidth result was obtained.
+
+The growth stage now records a fresh before-allocation snapshot, classifies
+shared-dominant chunks using the existing 10% delta tolerance, tracks the
+first such allocation and consecutive streak, and checks shared release
+against accumulated shared-dominant bytes and the initial shared baseline.
+Two or more consecutive shared-dominant increments plus consistent release
+produce growth_spillover_observed; weaker evidence is recorded separately.
+If pagefile growth is unconfirmed, stage 2 remains blocked and the terminal
+status distinguishes observed spillover from missing bandwidth data. Exit 2
+still indicates incomplete formal benchmark. The 85% normal ceiling, 92%
+opt-in growth ceiling, absolute reserves, allocation cap and wait cap are
+unchanged. No manual pagefile change, automatic ceiling escalation, CPU
+filler or timed GPU test above the normal guard is introduced. The Windows
+ARM64 build and physical-device validation of this change remain pending.

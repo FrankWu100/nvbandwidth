@@ -604,16 +604,24 @@ bool externalGrowth(const Segments& previous, const Segments& now) {
 // Stage 1 only: no TMA warmup, no timed operation, no host-memory filler.
 // Verify actual pagefile capacity AND commit limit grew before claiming growth.
 // Keep the same explicit cap and safety reserves. Release before stage 2.
-bool growCommitCapacity(Recorder& log, CUcontext ctx, U64 cap) {
+struct GrowthResult {
+    bool grown = false;
+    bool spilloverEvidence = false;
+};
+GrowthResult growCommitCapacity(Recorder& log, CUcontext ctx, U64 cap) {
     const auto initial = systemMemory();
     const auto initialPagefile = pagefileSizeBytes();
     if (!initialPagefile || !*initialPagefile) {
         log.row("pagefile_growth_stopped", 0, 0, "", -1, -1, "pagefile_size_unavailable_or_zero");
-        return false;
+        return {};
     }
     auto previous = log.row("pagefile_growth_begin", 0, 0, "", -1, -1,
         "initial_pagefile_mib=" + std::to_string(*initialPagefile/MiB) + ";" +
         budgetDetails(initial, 0, growthCeilingPct));
+    const auto baseline = previous;
+    U64 sharedEvidenceBytes = 0, sharedStreak = 0, longestStreak = 0;
+    U64 firstSharedPressure = 0;
+    std::optional<U64> firstSharedAdapterDedicated;
     std::vector<std::unique_ptr<ProbeBuffer>> filler;
     U64 held = 0;
     int waits = 0;
@@ -680,21 +688,61 @@ bool growCommitCapacity(Recorder& log, CUcontext ctx, U64 cap) {
             reason = guard(state, chunk + margin, growthCeilingPct);
         }
         if (!reason.empty()) { stop = reason + ";" + budgetDetails(state, chunk + margin, growthCeilingPct); break; }
+        // Fresh before snapshot: don't attribute background drift during a
+        // growth wait or between iterations to the next allocation.
+        const auto beforeChunk = log.row("pagefile_growth_before_alloc", held, chunk);
+        if (externalGrowth(previous, beforeChunk)) { stop = "external_gpu_accounting_jump"; break; }
+        const auto fresh = systemMemory();
+        reason = guard(fresh, chunk + margin, growthCeilingPct);
+        if (!reason.empty()) { stop = reason + ";" + budgetDetails(fresh, chunk + margin, growthCeilingPct); break; }
         try { filler.push_back(std::make_unique<ProbeBuffer>(chunk, ctx)); }
         catch (const std::exception& e) { stop = std::string("allocation_failed;") + e.what(); break; }
         held += chunk;
         const auto after = systemMemory();
         reason = guard(after, 0, growthCeilingPct);
         if (!reason.empty()) { stop = reason + ";" + budgetDetails(after, 0, growthCeilingPct); break; }
-        const auto now = log.row("pagefile_growth_pressure", held, 0);
-        if (externalGrowth(previous, now)) { stop = "external_gpu_accounting_jump"; break; }
+        const auto now = log.row("pagefile_growth_pressure", held, chunk);
+        if (externalGrowth(beforeChunk, now)) { stop = "external_gpu_accounting_jump"; break; }
+        if (evidence(beforeChunk, now, chunk) == uma::Evidence::SharedDominant) {
+            sharedEvidenceBytes += chunk;
+            ++sharedStreak;
+            longestStreak = (std::max)(longestStreak, sharedStreak);
+            if (!firstSharedPressure) {
+                firstSharedPressure = held;
+                firstSharedAdapterDedicated = now.adapterDedicated;
+                log.row("growth_first_shared_dominant", held, chunk, "", -1, -1,
+                        "aggregate_allocation_delta");
+            }
+        } else {
+            sharedStreak = 0;
+        }
         previous = now;
     }
-    log.row(grown ? "pagefile_growth_finished" : "pagefile_growth_stopped", held, 0, "", -1, -1, stop);
+    const auto beforeRelease = log.row(grown ? "pagefile_growth_finished" : "pagefile_growth_stopped",
+                                       held, 0, "", -1, -1, stop);
     filler.clear();
-    log.row("pagefile_growth_released", 0, 0, "", -1, -1,
+    const auto afterRelease = log.row("pagefile_growth_released", 0, 0, "", -1, -1,
         budgetDetails(systemMemory(), 0, 85));
-    return grown;
+    const double sharedRelease = double(beforeRelease.shared) - double(afterRelease.shared);
+    const double tolerance = double(sharedEvidenceBytes) * 0.10;
+    const bool releaseConsistent = sharedEvidenceBytes &&
+        std::abs(sharedRelease - double(sharedEvidenceBytes)) <= tolerance &&
+        std::abs(double(afterRelease.shared) - double(baseline.shared)) <= tolerance;
+    const bool observed = longestStreak >= 2 && releaseConsistent;
+    std::ostringstream result;
+    result << "shared_dominant_alloc_mib=" << sharedEvidenceBytes/MiB
+           << ";max_consecutive=" << longestStreak
+           << ";first_shared_pressure_mib=" << firstSharedPressure/MiB
+           << ";shared_release_mib=" << sharedRelease/MiB
+           << ";release_consistent=" << (releaseConsistent ? 1 : 0)
+           << ";pagefile_grown=" << (grown ? 1 : 0)
+           << ";bandwidth_measured=0";
+    if (firstSharedAdapterDedicated)
+        result << ";first_shared_adapter_dedicated_mib=" << *firstSharedAdapterDedicated/MiB;
+    log.row(observed ? "growth_spillover_observed" :
+            sharedEvidenceBytes ? "growth_spillover_candidate" : "growth_spillover_not_observed",
+            0, 0, "", -1, -1, result.str());
+    return {grown, observed};
 }
 
 struct MeasurementSegments { Segments before, after; };
@@ -800,9 +848,12 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             const U64 required = target + warmupReserve + 2*size + margin;
             if (initialCommitBudget < required ||
                 !guard(preflight, warmupReserve + 2*size + margin, pct).empty()) {
-                std::cerr << "UMA v2.4.2: independent pagefile growth before warm-up.\n";
-                if (!growCommitCapacity(log, primary.ctx, pressureMiB*MiB)) {
-                    log.row("spillover_not_observed", 0, 0, "", -1, -1, "pagefile_growth_unconfirmed");
+                std::cerr << "UMA v2.4.3: independent pagefile growth before warm-up.\n";
+                const auto growth = growCommitCapacity(log, primary.ctx, pressureMiB*MiB);
+                if (!growth.grown) {
+                    log.row(growth.spilloverEvidence ? "spillover_observed_bandwidth_not_measured" :
+                            "spillover_bandwidth_not_measured", 0, 0, "", -1, -1,
+                            "pagefile_growth_unconfirmed;ordinary_measurement_ceiling_unchanged");
                     return 2;
                 }
                 requireBudget(warmupReserve + 2*size + margin, pct);
@@ -867,7 +918,7 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             return 0;
         }
         // Warm all device operations before any placement snapshot.
-        std::cerr << "UMA v2.4.2 GPU-exclusive spillover experiment.\n";
+        std::cerr << "UMA v2.4.3 GPU-exclusive spillover experiment.\n";
         int major = 0;
         checkCuda(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "COMPUTE_CAPABILITY_MAJOR");
         if (major < 9) throw std::runtime_error("Spillover TMA requires compute capability >= 9");
