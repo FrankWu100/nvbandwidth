@@ -551,3 +551,28 @@ Aggregate process counters cannot prove pointer residency, identify migrated
 filler, or exclude all changes between samples. The cushion refers to observed
 aggregate shared growth, not a guarantee of physical resident pages. Windows
 ARM64 build and hardware validation remain pending.
+
+
+## v2.11: prioritize measurement budget over shared cushion
+
+The v2.10 hardware run reached 57984 MiB filler and 1536 MiB aggregate
+extra Shared, then all three B allocations were blocked by a projected
+commit gap of approximately 31–82 MiB. The fixed 768 MiB measurement
+reservation was consumed by small background fluctuations. Baseline and
+recovery succeeded; no paired bandwidth was measured in that run.
+
+Filler planning now reserves an additional best-effort 512 MiB on top
+of the existing 2*buffer + 256 MiB measurement allowance. Before each
+metric attempt, check the budget and, when needed, release recent filler
+chunks (at most 32 chunks / 2 GiB per attempt) with B absent. Prefer the
+extra headroom, but preserve remaining spillover when the hard measurement
+budget passes. Record pressure_trim_before/after and pair_budget_status.
+Revalidate B after trimming, never infer its placement from cushion alone.
+Check again before B allocation and before every timed operation; if the
+projected staging budget is lost while B is held, release B and retry the
+metric, subject to the existing attempt cap. CUDA errors and hard guard
+failures inside operations still abort. The selected percentage, absolute
+reserves, simultaneous pressure cap, 2 GiB cushion target and 1 GiB refill
+threshold are unchanged. Filler may fall below target to prioritize actual
+measurements. Aggregate accounting cannot prove individual residency.
+Windows ARM64 build and hardware validation are pending.

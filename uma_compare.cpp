@@ -1329,7 +1329,7 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             return 0;
         }
         // Warm all device operations before any placement snapshot.
-        std::cerr << "UMA v2.10 GPU-exclusive spillover experiment.\n";
+        std::cerr << "UMA v2.11 GPU-exclusive spillover experiment.\n";
         int major = 0;
         checkCuda(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "COMPUTE_CAPABILITY_MAJOR");
         if (major < 9) throw std::runtime_error("Spillover TMA requires compute capability >= 9");
@@ -1362,6 +1362,11 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
         auto snapshot = anchor;
         const auto initial = systemMemory();
         const U64 measurementReserve = 2*size + margin;
+        // Leave room for ordinary commit fluctuations, not only the next
+        // allocation. This is a best-effort filler planning margin, not
+        // a new hard requirement for the actual measurement.
+        constexpr U64 pairSlack = 512*MiB;
+        const U64 fillerReserve = measurementReserve + pairSlack;
         const unsigned pressurePct = pct;
         const U64 ceiling = U64(static_cast<long double>(initial.limit) * pressurePct / 100);
         auto subtract = [](U64 x, U64 y) -> U64 { return x > y ? x-y : 0; };
@@ -1380,6 +1385,8 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
              << ";growth_target_bps=" << growthTargetBps
              << ";growth_resume_bps=" << growthResumeBps
              << ";commit_budget_mib=" << commitBudget/MiB
+             << ";measurement_reserve_mib=" << measurementReserve/MiB
+             << ";filler_planning_reserve_mib=" << fillerReserve/MiB
              << ";physical_snapshot_budget_mib=" << physicalBudget/MiB
              << ";cuda_budget_mib=" << cudaBudget/MiB;
         if (reportedTotal) plan << ";nvml_reported_total_mib=" << *reportedTotal/MiB;
@@ -1430,19 +1437,19 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
                 U64 chunk = (std::min)(step, requested-held);
                 if (extra >= 128*MiB)
                     chunk = (std::min)(chunk, (std::max)(64*MiB, target-extra));
-                auto reason = guard(memory, chunk + measurementReserve, pressurePct);
+                auto reason = guard(memory, chunk + fillerReserve, pressurePct);
                 while (!reason.empty() && chunk > 64*MiB) {
                     chunk = (std::min)(chunk > 256*MiB ? 256*MiB : 64*MiB, requested-held);
-                    reason = guard(memory, chunk + measurementReserve, pressurePct);
+                    reason = guard(memory, chunk + fillerReserve, pressurePct);
                 }
                 if (!reason.empty()) {
-                    stop = reason + ";" + budgetDetails(memory, chunk + measurementReserve, pressurePct);
+                    stop = reason + ";" + budgetDetails(memory, chunk + fillerReserve, pressurePct);
                     break;
                 }
                 const auto fresh = systemMemory();
-                reason = guard(fresh, chunk + measurementReserve, pressurePct);
+                reason = guard(fresh, chunk + fillerReserve, pressurePct);
                 if (!reason.empty()) {
-                    stop = reason + ";" + budgetDetails(fresh, chunk + measurementReserve, pressurePct);
+                    stop = reason + ";" + budgetDetails(fresh, chunk + fillerReserve, pressurePct);
                     break;
                 }
                 // Allocation or CUDA failures are not ordinary placement drift.
@@ -1460,6 +1467,53 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
                     "target_mib=" + std::to_string(target/MiB) +
                     ";observed_extra_shared_mib=" + std::to_string(sharedExtra(snapshot)/MiB) +
                     ";stop=" + stop);
+        };
+        // If background commit consumed the reservation, give measurement
+        // priority over the cushion. Release only our newest filler chunks,
+        // with B absent. Never close or modify other processes. Prefer an
+        // extra 512 MiB headroom, but accept the actual hard budget when
+        // more trimming would sacrifice all observed spillover.
+        auto makePairRoom = [&](U64 required) {
+            constexpr unsigned maxTrimChunks = 32;
+            constexpr U64 maxTrimBytes = 2*GiB;
+            U64 trimmed = 0;
+            for (unsigned i = 0; i < maxTrimChunks; ++i) {
+                const auto mem = systemMemory();
+                const auto hard = guard(mem, required, pct);
+                const auto preferred = guard(mem, required + pairSlack, pct);
+                if (preferred.empty() || filler.empty()) break;
+                const auto bytes = U64(filler.back()->getBufferSize());
+                if (bytes > maxTrimBytes-trimmed) break;
+                const auto before = log.row("pressure_trim_before", held, bytes, "", -1, -1,
+                    "reason=" + preferred + ";hard_budget=" + (hard.empty() ? "pass" : hard));
+                if (externalGrowth(snapshot, before))
+                    throw std::runtime_error("External GPU accounting jump before filler trim");
+                if (hard.empty() && sharedExtra(before) <= bytes + 128*MiB) {
+                    snapshot = before;
+                    break;
+                }
+                filler.pop_back();
+                held -= bytes;
+                trimmed += bytes;
+                // WDDM/system counters can lag cuMemFree. Poll briefly,
+                // but do not allocate or wait indefinitely.
+                for (int j = 0; j < 3; ++j) {
+                    if (guard(systemMemory(), required + pairSlack, pct).empty()) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                const auto after = log.row("pressure_trim_after", held, bytes, "", -1, -1,
+                    "trimmed_total_mib=" + std::to_string(trimmed/MiB));
+                if (externalGrowth(before, after))
+                    throw std::runtime_error("External GPU accounting jump during filler trim");
+                snapshot = after;
+            }
+            const auto mem = systemMemory();
+            const auto reason = guard(mem, required, pct);
+            log.row("pair_budget_status", held, 0, "", -1, -1,
+                std::string(reason.empty() ? "ready" : "blocked_" + reason) +
+                ";trimmed_mib=" + std::to_string(trimmed/MiB) +
+                ";" + budgetDetails(mem, required, pct));
+            return reason.empty();
         };
         fillTo(sharedTarget);
         const char* metricNames[] = {"sm_read", "tma_read", "sm_write"};
@@ -1482,9 +1536,9 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
                     fillTo(goal);
                 }
                 forceRefill = false;
-                const auto budget = systemMemory();
-                auto reason = guard(budget, measurementReserve, pct);
-                if (!reason.empty()) {
+                if (!makePairRoom(measurementReserve)) {
+                    const auto budget = systemMemory();
+                    const auto reason = guard(budget, measurementReserve, pct);
                     log.row("pair_metric_status", held, size, metricNames[m], -1, -1,
                             "blocked_by_guard;" + reason + ";" + budgetDetails(budget, measurementReserve, pct));
                     break;
@@ -1493,7 +1547,14 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
                 const auto beforeB = log.row("before_b", held, size, metricNames[m], -1, -1, attemptNote);
                 if (externalGrowth(snapshot, beforeB))
                     throw std::runtime_error("External GPU accounting jump before B allocation");
-                requireBudget(measurementReserve, pct);
+                // If commit moved again after the budget snapshot, retry
+                // with B absent rather than losing the whole experiment.
+                const auto finalBudget = systemMemory();
+                if (!guard(finalBudget, measurementReserve, pct).empty()) {
+                    log.row("pair_attempt_status", held, size, metricNames[m], -1, -1,
+                            attemptNote + ";budget_changed_before_b");
+                    continue;
+                }
                 auto b = std::make_unique<ProbeBuffer>(size, primary.ctx);
                 requireBudget(0, pct);
                 const auto afterB = log.row("after_b", held, size, metricNames[m], -1, -1, attemptNote);
@@ -1523,6 +1584,18 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
                         // Earlier attempts restart on drift. Last attempt
                         // collects the rest as explicitly provisional data.
                         if (!consistent && attempt < maxAttempts) break;
+                        // Full staging allowance still required. If it
+                        // disappeared while B is held, release B below and
+                        // let the next attempt trim. No allocation here.
+                        const auto stageBudget = systemMemory();
+                        const auto stageReason = guard(stageBudget, size + margin, pct);
+                        if (!stageReason.empty()) {
+                            consistent = false;
+                            log.row("pair_sample_status", held, size, metricNames[m], -1, -1,
+                                attemptNote + ";phase=" + phase + ";staging_budget_changed;" +
+                                stageReason + ";" + budgetDetails(stageBudget, size + margin, pct));
+                            break;
+                        }
                         const auto observed = measure(log, phase, held, isA ? *a : *b, scratch, pct, m);
                         ++measured;
                         const bool beforeStable = checkPair(observed.before);
