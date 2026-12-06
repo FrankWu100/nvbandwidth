@@ -915,13 +915,16 @@ int main(int argc, char **argv) {
     std::string umaCsv;
     std::uint64_t umaPressureMiB = 0;
     std::uint32_t umaCommitLimit = 80;
-    bool umaDirect = false, umaDirectTma = false;
+    bool umaDirect = false, umaDirectTma = false, umaGrowPagefile = false;
     program.add_argument("--uma-direct")
         .help("Compare direct device and mapped Shared allocations (no pressure; requires --uma-compare)")
         .flag().store_into(umaDirect);
     program.add_argument("--uma-direct-tma")
         .help("Include TMA read in direct mode; requires --uma-direct")
         .flag().store_into(umaDirectTma);
+    program.add_argument("--uma-grow-pagefile")
+        .help("Opt-in bounded commit pressure to let Windows grow its system-managed pagefile; requires nonzero UMA pressure")
+        .flag().store_into(umaGrowPagefile);
     program.add_argument("--uma-compare")
         .help("Experimental RTX Spark allocation-order comparison; write CSV to PATH (opt-in)")
         .metavar("PATH").default_value(std::string{}).store_into(umaCsv);
@@ -1070,13 +1073,14 @@ int main(int argc, char **argv) {
     gSettings.bufferSizeUserOverride = program.is_used("--bufferSize");
 #if defined(_WIN32) && !defined(MULTINODE)
     const bool umaRequested = program.is_used("--uma-compare");
-    if ((!umaRequested && (program.is_used("--uma-pressure-mib") || program.is_used("--uma-commit-limit") || umaDirect || umaDirectTma)) ||
+    if ((!umaRequested && (program.is_used("--uma-pressure-mib") || program.is_used("--uma-commit-limit") || umaDirect || umaDirectTma || umaGrowPagefile)) ||
         (umaDirectTma && !umaDirect) || (umaDirect && umaPressureMiB != 0) ||
+        (umaGrowPagefile && (umaDirect || !umaPressureMiB || umaCommitLimit != 85)) ||
         (umaRequested && (umaCsv.empty() || printVersion || program.get<bool>("--list") ||
                           program.is_used("--testcase") || program.is_used("--testcasePrefixes") ||
                           !pairUuids.empty() || gSettings.outputFormat != "text" || legacyJson ||
                           program.get<bool>("--force-le-variant") || gSettings.useHugePages))) {
-        output->recordError("UMA requires --uma-compare PATH and cannot be combined with testcase selection, JSON/perf output, LE, huge pages, pair, version or list.");
+        output->recordError("UMA requires --uma-compare PATH and cannot be combined with testcase selection, JSON/perf output, LE, huge pages, pair, version or list. --uma-grow-pagefile requires nonzero pressure, --uma-commit-limit 85, and no --uma-direct.");
         output->print();
         return 1;
     }
@@ -1337,7 +1341,7 @@ int main(int argc, char **argv) {
 #if defined(_WIN32) && !defined(MULTINODE)
     if (umaRequested) {
         const int result = runUmaCompare(umaCsv, gSettings.bufferSizeMiB,
-                                         umaPressureMiB, umaCommitLimit, umaDirect, umaDirectTma);
+                                         umaPressureMiB, umaCommitLimit, umaDirect, umaDirectTma, umaGrowPagefile);
         for (auto testcase : testcases) delete testcase;
         env->finalize();
         return result;

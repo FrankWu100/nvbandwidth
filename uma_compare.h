@@ -6,4 +6,4 @@
 // Windows-only opt-in experiment, deliberately separate from the default suite.
 int runUmaCompare(const std::string& csvPath, std::uint64_t bufferMiB,
                   std::uint64_t pressureMiB, std::uint32_t commitLimitPct,
-                  bool direct = false, bool directTma = false);
+                  bool direct = false, bool directTma = false, bool growPagefile = false);

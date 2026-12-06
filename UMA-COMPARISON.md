@@ -198,3 +198,41 @@ verify the actual Commit Limit, and restart only at a planned time if required.
 A larger page file is not additional GPU RAM. Page file usage telemetry beyond
 system commit accounting is deferred. V2.3 requires Windows ARM64 build and
 physical-device validation. Avoid high-pressure tests during important work.
+
+
+## v2.4: system-managed pagefile growth and paging telemetry
+
+Windows pagefile policy is left untouched. Confirm system-managed paging and
+adequate disk space before running the explicitly opted-in growth experiment.
+The ordinary commit ceiling remains 60–85%. The growth flag requires nonzero
+CUDA pressure and --uma-commit-limit 85; it is incompatible with direct mode.
+During pressure only, it allows up to 92% projected commit, retains the 8 GiB
+commit and available-RAM reserves and the 2 GiB CUDA reserve, and shrinks chunks
+to 64 MiB from 88% commit onward. Above 90%, stop allocating and poll for Windows
+to increase Commit Limit (at most 20 seconds per wait, two waits maximum).
+If growth is absent or insufficient, a guard rejects pressure, or CUDA fails,
+stop adding pressure; release on timeout and do not force a pagefile change.
+The B allocation and every timed measurement retain the ordinary 85% ceiling.
+The explicit 64 GiB pressure cap is unchanged. No CPU stressor or arbitrary
+host-memory filler is used. The test can still cause system stalls, application
+allocation failures or paging; do not run during important work. No guarantee
+that Windows will grow the pagefile or that any GPU allocation is resident.
+
+```bat
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-spillover-v24-grow.csv -b 128 -i 5 --uma-pressure-mib 65536 --uma-commit-limit 85 --uma-grow-pagefile
+```
+
+Every UMA experiment also writes PATH.paging.csv at approximately one-second
+intervals, independently of CUDA timing. The main CSV gains unix_ms for joining
+both files. The companion CSV records system commit, commit limit, available
+RAM, total pagefile size and used bytes (EnumPageFilesW), PDH page input/output
+and read/write rates, modified-page bytes, pagefile usage, disk read/write rates
+and CPU utilization. Unavailable measurements are blank, not zero; rate counters
+may lack a first sample. The sampling thread is joined at scope exit. CUDA
+allocation/release evidence remains mandatory. An observed commit limit increase
+alone is not proof of pagefile growth: check the actual pagefile size column.
+Paging counters and disk rates are system-wide and include file-backed activity;
+they cannot identify pagefile.sys-specific I/O or attribute GPU bandwidth changes
+without further controlled tests. CPU DRAM load and deliberately forced paging
+are separate future experiments. Windows ARM64 compilation and hardware testing
+remain pending.
