@@ -373,6 +373,12 @@ struct Recorder {
         if (cuDeviceGetPCIBusId(pci, sizeof(pci), dev) == CUDA_SUCCESS &&
             nvmlDeviceGetHandleByPciBusId(pci, &nvml) != NVML_SUCCESS) nvml = nullptr;
     }
+    std::optional<U64> reportedMemoryTotal() const {
+        nvmlMemory_t m{};
+        if (nvml && nvmlDeviceGetMemoryInfo(nvml, &m) == NVML_SUCCESS && m.total)
+            return U64(m.total);
+        return {};
+    }
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     Segments row(const char* phase, U64 pressure, U64 bytes, const char* metric = "",
                  double bw = -1, double cv = -1, const std::string& note = "") {
@@ -445,10 +451,10 @@ MeasurementSegments measure(Recorder& log, const char* phase, U64 pressure, Prob
 
 int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, std::uint32_t pct, bool direct, bool directTma) {
     // Hard caps: no default pressure; explicit user cap, small chunks and no policy escalation.
-    if (bufferMiB < 64 || bufferMiB > 1024 || pressureMiB > 32768 || pct < 60 || pct > 85 ||
+    if (bufferMiB < 64 || bufferMiB > 1024 || pressureMiB > 65536 || pct < 60 || pct > 85 ||
         gSettings.averageLoopCount < 1 || gSettings.averageLoopCount > 10 ||
         gSettings.loopCount < 1 || gSettings.loopCount > 32 || gSettings.skipVerification || gSettings.useMean) {
-        std::cerr << "UMA: buffer 64..1024 MiB; pressure 0..32768 MiB; commit 60..85%; samples 1..10; loops 1..32; verification and median required.\n";
+        std::cerr << "UMA: buffer 64..1024 MiB; pressure 0..65536 MiB; commit 60..85%; samples 1..10; loops 1..32; verification and median required.\n";
         return 1;
     }
     if ((direct && (bufferMiB % 2 || pressureMiB != 0)) || (directTma && !direct)) {
@@ -541,7 +547,7 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
             return 0;
         }
         // Warm all device operations before any placement snapshot.
-        std::cerr << "UMA v2.2 GPU-exclusive spillover experiment.\n";
+        std::cerr << "UMA v2.3 GPU-exclusive spillover experiment.\n";
         int major = 0;
         checkCuda(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "COMPUTE_CAPABILITY_MAJOR");
         if (major < 9) throw std::runtime_error("Spillover TMA requires compute capability >= 9");
@@ -568,11 +574,49 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
         std::vector<std::unique_ptr<ProbeBuffer>> filler;
         U64 held = 0;
         const U64 requested = pressureMiB * MiB;
+        // On this WDDM device NVML reports the framebuffer-memory total.
+        // This is a planning hint only, not a driver placement boundary.
+        const auto reportedTotal = log.reportedMemoryTotal();
+        auto snapshot = anchor;
+        const auto initial = systemMemory();
+        const U64 measurementReserve = 2*size + margin;
+        const U64 ceiling = U64(static_cast<long double>(initial.limit) * pct / 100);
+        auto subtract = [](U64 x, U64 y) -> U64 { return x > y ? x-y : 0; };
+        const U64 commitBudget = subtract(
+            (std::min)(subtract(ceiling, initial.commit),
+                       subtract(subtract(initial.limit, initial.commit), reserve)),
+            measurementReserve);
+        const U64 physicalBudget = subtract(subtract(initial.available, reserve), measurementReserve);
+        const U64 cudaBudget = subtract(subtract(initial.cudaFree, cudaReserve), measurementReserve);
+        std::ostringstream plan;
+        plan << "cap_mib=" << requested/MiB
+             << ";commit_budget_mib=" << commitBudget/MiB
+             << ";physical_snapshot_budget_mib=" << physicalBudget/MiB
+             << ";cuda_budget_mib=" << cudaBudget/MiB;
+        if (reportedTotal) plan << ";nvml_reported_total_mib=" << *reportedTotal/MiB;
+        if (reportedTotal && anchor.adapterDedicated) {
+            const U64 gap = subtract(*reportedTotal, *anchor.adapterDedicated);
+            plan << ";estimated_dedicated_gap_mib=" << gap/MiB;
+            if ((std::min)({requested, commitBudget, cudaBudget}) < gap)
+                plan << ";boundary_may_be_outside_initial_budget";
+        }
+        log.row("pressure_plan", 0, size, "", -1, -1, plan.str());
         std::string stop = "requested_cap";
         while (held < requested) {
-            U64 chunk = (std::min)(256*MiB, requested-held);
-            // Reserve B AND the full read staging buffer.
-            auto reason = guard(systemMemory(), chunk + 2*size + margin, pct);
+            U64 step = 256*MiB;
+            if (reportedTotal && snapshot.adapterDedicated) {
+                const U64 gap = subtract(*reportedTotal, *snapshot.adapterDedicated);
+                step = gap > 8*GiB ? GiB : gap > 2*GiB ? 256*MiB : 64*MiB;
+            }
+            U64 chunk = (std::min)(step, requested-held);
+            // Re-evaluate immediately before every chunk. Never bypass the
+            // existing reserves or ceiling; reduce the step near a guard.
+            const auto memory = systemMemory();
+            auto reason = guard(memory, chunk + measurementReserve, pct);
+            while (!reason.empty() && chunk > 64*MiB) {
+                chunk = (std::min)(chunk > 256*MiB ? 256*MiB : 64*MiB, requested-held);
+                reason = guard(memory, chunk + measurementReserve, pct);
+            }
             if (!reason.empty()) { stop = reason; break; }
             try { filler.push_back(std::make_unique<ProbeBuffer>(chunk, primary.ctx)); }
             catch (const std::exception& e) {
@@ -582,6 +626,7 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
             held += chunk;
             requireBudget(0, pct);
             auto now = log.row("pressure", held, 0);
+            snapshot = now;
             requireBudget(0, pct);
             if (now.shared > anchor.shared && now.shared-anchor.shared >= 128*MiB) {
                 stop = "shared_growth_observed"; break;

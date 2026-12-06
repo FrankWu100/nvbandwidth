@@ -160,7 +160,41 @@ build-arm64-uma\nvbandwidth.exe --uma-compare uma-spillover-128-8g.csv -b 128 -i
 Do not raise the commit ceiling to force a result. If the guard prevents
 crossing the boundary, preserve the CSV. Try a safe naturally higher dedicated
 load or a planned, separately authorized idle-machine experiment. No existing
-model is closed; active workloads may suffer contention. V2.2 has not been
-compiled or run on Windows ARM64. Random access/page-stride latency is deferred.
+model is closed; active workloads may suffer contention. V2.2 compiled and ran on RTX Spark N1X; an 8 GiB pressure test correctly reported no spillover. Random access/page-stride latency is deferred.
 NVIDIA documents non-configurable placement and smaller shared pages:
 https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/latest/uma/umacuda.html
+
+
+## v2.3: adaptive pressure, explicit 64 GiB cap
+
+The default pressure remains zero. The maximum explicit --uma-pressure-mib
+is now 65536 (64 GiB); it is not an allocation target. Existing guards,
+including the 85% maximum commit ceiling, 8 GiB physical/commit reserves,
+2 GiB CUDA reserve, and staging allowance, are unchanged.
+
+The pressure_plan CSV row records the initial commit, physical-snapshot
+and CUDA budgets, and the NVML reported memory total / estimated gap
+when available. NVML total is a heuristic for step selection on RTX Spark
+WDDM, not a guarantee of the dedicated allocation boundary. The physical
+snapshot budget is not a cumulative pressure limit: dedicated allocations
+may leave CPU-visible available RAM nearly unchanged. All guards are
+re-evaluated before each chunk. Step sizes are 1024 MiB when more than 8 GiB
+from the estimated boundary, 256 MiB within 8 GiB, and 64 MiB within 2 GiB.
+If capacity or adapter accounting is unavailable, use 256 MiB. If the guard
+rejects a larger step, retry the budget check with a smaller step, never
+with a higher ceiling. Stop on observed shared growth, guard, allocation
+failure, or explicit cap; A/B evidence requirements are unchanged.
+
+Example for a controlled test after checking actual system headroom:
+
+```bat
+cmake --build build-arm64-uma --parallel 4
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-spillover-v23-128-64g.csv -b 128 -i 5 --uma-pressure-mib 65536 --uma-commit-limit 85
+```
+
+No OS/page-file changes, process shutdown or reboot are performed by the
+benchmark. An operator may separately adjust the page file if appropriate,
+verify the actual Commit Limit, and restart only at a planned time if required.
+A larger page file is not additional GPU RAM. Page file usage telemetry beyond
+system commit accounting is deferred. V2.3 requires Windows ARM64 build and
+physical-device validation. Avoid high-pressure tests during important work.
