@@ -271,6 +271,10 @@ else()
 endif()
 
 add_executable(nvbandwidth ${src})
+if(WIN32 AND NOT MULTINODE)
+    target_sources(nvbandwidth PRIVATE uma_compare.cpp)
+    target_link_libraries(nvbandwidth pdh psapi)
+endif()
 target_include_directories(nvbandwidth PRIVATE
     ${CMAKE_CURRENT_BINARY_DIR}
     ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}

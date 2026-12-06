@@ -1,0 +1,124 @@
+# Experimental RTX Spark WDDM allocation-order comparison
+
+Base: NVIDIA nvbandwidth v1.0.0 commit `96b7eede230ed274be8ece738234d464c2a79d4b`.
+This is an experimental Windows-only, single-CUDA-device mode. The original
+suite and its 48 testcase IDs are unchanged. It is never run automatically.
+
+## Build (ARM64 Developer Command Prompt)
+
+```bat
+set "PATH=%CUDA_PATH%\bin;%PATH%"
+set "LIB=%CUDA_PATH%\lib\arm64;%LIB%"
+cmake -S . -B build-arm64-uma -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121 -DCMAKE_CXX_FLAGS="/utf-8" -DCMAKE_CUDA_FLAGS="-Xcompiler=/utf-8"
+cmake --build build-arm64-uma --parallel 4
+```
+
+First validate the ordinary suite and the new mode without pressure:
+
+```bat
+build-arm64-uma\nvbandwidth.exe --version
+build-arm64-uma\nvbandwidth.exe -l
+build-arm64-uma\nvbandwidth.exe -b 128 -i 3 -t 42 43 44
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-smoke.csv -b 128 -i 3 --uma-commit-limit 85
+```
+
+Only if the smoke test succeeds and there is sufficient memory budget, run
+with an explicitly bounded pressure allocation, for example:
+
+```bat
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-pressure-2g.csv -b 256 -i 5 --uma-pressure-mib 2048 --uma-commit-limit 85
+```
+
+No pressure is allocated by default. The default commit ceiling is 80%;
+explicit values 60..85 are allowed. Buffer range 64..1024 MiB, pressure cap
+0..32768 MiB. The cap is not a target that must be achieved. Pressure is
+allocated with cuMemAlloc and touched in 256 MiB or smaller increments. Each
+step reserves space for buffer B and verification overhead and stops if the
+budget is inadequate or current-process shared usage grows by 128 MiB. The
+experiment requires at least 8 GiB of system available RAM, 8 GiB of commit
+headroom, 2 GiB of CUDA free capacity and an additional 256 MiB projected
+margin for benchmark work. These are conservative estimates, not a guarantee:
+other processes may allocate concurrently and guards are checked between
+CUDA operations, not inside a kernel. Stop if the active workload is sensitive
+to any slowdown. The process never unloads another model or changes OS settings.
+An upstream CUDA assertion may terminate the experiment; the OS/driver should
+reclaim its allocations. No new background service is installed.
+
+## Interpretation
+
+A and B use identical raw CUDA device allocations. They are named by allocation
+order, not by proven residency. Both remain allocated for the paired tests, which
+reuse upstream SM read, TMA read and SM write operations, with verification on.
+The CSV includes before/after allocation and release, before/after measurements,
+pressure bytes, per-process WDDM Dedicated/Shared Usage bytes, Commit, available
+RAM and CUDA free bytes. The WDDM counters are matched to this process PID and
+CUDA adapter LUID. Invalid or missing counters stop the experiment rather than
+becoming zero. The provider is sampled outside the timed kernel.
+
+Inspect `after_a - before_a`, `after_b - before_b`, and `after_b -
+after_b_release`, and compare the paired results. A shared-dominant increment and
+corresponding release are evidence consistent with shared placement; they are
+not per-allocation residency proof. Other allocations may migrate between
+segments, and aggregate counters can lag. Do not label A Dedicated and B Shared
+when the deltas are mixed, ambiguous or do not cross the boundary. If pressure
+cannot be added inside the guard, this run does not establish the difference.
+A baseline and recovery help detect drift; concurrent LLM workloads can still
+confound comparisons. The CSV's `cv` is the upstream coefficient of variation.
+A `complete` row is required for a fully completed run; an incomplete CSV is
+partial diagnostic data only. The program refuses to overwrite a readable
+existing CSV. The ordinary JSON output format is not used for this mode.
+
+NVIDIA background: https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/latest/uma/umacuda.html
+
+This first implementation has not been compiled or exercised on Windows ARM64.
+Copy and pointer-chase/page-stride latency are intentionally deferred until the
+allocation/telemetry experiment is validated.
+
+## v2: direct allocation paths (no pressure)
+
+`--uma-direct` adds a second mode; omit it to retain the v1 allocation-order
+spillover experiment. No new pressure is allocated in direct mode. Three
+same-sized buffers coexist in the same primary CUDA context:
+
+| CSV allocation name | API | Intended memory path |
+| --- | --- | --- |
+| device | cuMemAlloc | GPU-exclusive; Dedicated preferred, actual placement inferred from counters |
+| shared_cached | VirtualAlloc2 (2 MiB alignment) + cuMemHostRegister + cuMemHostGetDevicePointer | CPU/GPU coherent, L2-cacheable on RTX Spark according to NVIDIA |
+| shared_uncached | cuMemHostAlloc + cuMemHostGetDevicePointer | CPU/GPU coherent, non-L2-cacheable on RTX Spark according to NVIDIA |
+
+These paths test direct GPU reads/writes to their mapped addresses; there is no
+CPU/GPU transfer in the timed operation. Device pattern initialization retains
+upstream code; mapped host pattern initialization uses CPU stores outside the
+measurement. Verification reuses upstream code. The API cache policy does not
+prove actual cache hit rates or per-allocation WDDM residency. The Shared CPU/GPU
+coherent paths are not equivalent to a GPU-exclusive device allocation that has
+spilled over into Shared.
+
+Build the incremental v2 patch on top of v1, then run:
+
+```bat
+cmake --build build-arm64-uma --parallel 4
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-direct-128.csv --uma-direct -b 128 -i 3 --uma-commit-limit 85
+```
+
+After successful SM read/write verification, optionally test TMA:
+
+```bat
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-direct-tma-128.csv --uma-direct --uma-direct-tma -b 128 -i 5 --uma-commit-limit 85
+```
+
+Use an even MiB size (64..1024); host registration uses 2 MiB-aligned virtual
+address and size, not a guarantee of 2 MiB physical pages. Try 256 or 512 MiB
+only if guards allow. All requested paths are warmed at 64 MiB before the
+allocation snapshots. For each metric, forward and reverse order yields two
+measurements per type (A B C C B A). Each reports median and CV over `-i`
+upstream samples. Compare both rounds; do not use warmup rows as results.
+CSV phase names `before_alloc_*`, `after_alloc_*`, `before_release_*`,
+`after_release_*` retain evidence for placement. `complete` is required.
+Direct mode rejects nonzero pressure. The v1 guards remain, plus a full-size
+staging allowance and a projected 1280 MiB TMA first-use margin. Actual driver
+resource use can exceed estimates; upstream CUDA assertions may terminate.
+Use a fresh CSV path each run. SM read/write are the first smoke test; TMA
+mapped-pointer support must be verified separately. All v2 Windows ARM64
+compilation and execution are pending physical-device validation. No claim
+of actual Shared performance before reading the new results.

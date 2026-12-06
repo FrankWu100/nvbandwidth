@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: Apache-2.0
+// Experimental RTX Spark CUDA allocation-order comparison.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <psapi.h>
+#include <cuda.h>
+#include <vector_types.h>
+#include <atomic>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <cwctype>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <locale>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+#include "common.h"
+#include "memcpy.h"
+#include "uma_compare.h"
+
+namespace {
+using U64 = std::uint64_t;
+constexpr U64 MiB = 1024ULL * 1024ULL;
+constexpr U64 GiB = 1024ULL * MiB;
+constexpr U64 reserve = 8 * GiB;
+constexpr U64 cudaReserve = 2 * GiB;
+// Space for verification scratch, driver overhead and the next measurement.
+constexpr U64 margin = 256 * MiB;
+
+void checkCuda(CUresult code, const char* where) {
+    if (code == CUDA_SUCCESS) return;
+    const char* name = nullptr;
+    cuGetErrorName(code, &name);
+    throw std::runtime_error(std::string(where) + ": " + (name ? name : std::to_string(code)));
+}
+void checkPdh(PDH_STATUS code, const char* where) {
+    if (code == ERROR_SUCCESS) return;
+    std::ostringstream msg;
+    msg << where << ": PDH 0x" << std::hex << static_cast<unsigned long>(code);
+    throw std::runtime_error(msg.str());
+}
+
+struct PrimaryContext {
+    CUdevice device;
+    CUcontext ctx = nullptr;
+    CUcontext previous = nullptr;
+    explicit PrimaryContext(CUdevice d) : device(d) {
+        checkCuda(cuCtxGetCurrent(&previous), "cuCtxGetCurrent");
+        checkCuda(cuDevicePrimaryCtxRetain(&ctx, device), "cuDevicePrimaryCtxRetain");
+        CUresult status = cuCtxSetCurrent(ctx);
+        if (status != CUDA_SUCCESS) {
+            cuDevicePrimaryCtxRelease(device);
+            checkCuda(status, "cuCtxSetCurrent");
+        }
+    }
+    ~PrimaryContext() {
+        cuCtxSetCurrent(previous);
+        cuDevicePrimaryCtxRelease(device);
+    }
+    PrimaryContext(const PrimaryContext&) = delete;
+};
+
+// Three allocation paths; all expose a GPU-accessible pointer. Only the
+// host-backed types expose a CPU pointer. Never label device allocation as
+// dedicated residency without counter evidence.
+enum class Allocation { Device, SharedCached, SharedUncached };
+const char* allocationName(Allocation mode) {
+    switch (mode) {
+    case Allocation::Device: return "device";
+    case Allocation::SharedCached: return "shared_cached";
+    case Allocation::SharedUncached: return "shared_uncached";
+    }
+    return "unknown";
+}
+
+void* allocateAlignedHost(size_t bytes) {
+    // VirtualAlloc2 is exported by KernelBase on Windows versions where
+    // Kernel32 has no export for it. Both modules are already loaded.
+    using AllocFn = PVOID (WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG,
+                                  MEM_EXTENDED_PARAMETER*, ULONG);
+    static const AllocFn fn = []() -> AllocFn {
+        struct Module { const wchar_t* name; const char* label; };
+        const Module modules[] = {
+            {L"kernelbase.dll", "KernelBase.dll"},
+            {L"kernel32.dll", "Kernel32.dll"}
+        };
+        std::ostringstream errors;
+        for (const auto& module : modules) {
+            HMODULE handle = GetModuleHandleW(module.name);
+            if (!handle) {
+                const DWORD code = GetLastError();
+                errors << module.label << " GetModuleHandle=" << code << "; ";
+                continue;
+            }
+            FARPROC proc = GetProcAddress(handle, "VirtualAlloc2");
+            if (proc) {
+                std::cerr << "UMA: VirtualAlloc2 resolved via " << module.label << '\n';
+                return reinterpret_cast<AllocFn>(proc);
+            }
+            const DWORD code = GetLastError();
+            errors << module.label << " GetProcAddress=" << code << "; ";
+        }
+        throw std::runtime_error("VirtualAlloc2 unavailable: " + errors.str());
+    }();
+    MEM_ADDRESS_REQUIREMENTS requirements{};
+    requirements.Alignment = 2 * MiB;
+    MEM_EXTENDED_PARAMETER param{};
+    param.Type = MemExtendedParameterAddressRequirements;
+    param.Pointer = &requirements;
+    void* p = fn(GetCurrentProcess(), nullptr, bytes, MEM_RESERVE | MEM_COMMIT,
+                 PAGE_READWRITE, &param, 1);
+    if (!p) throw std::runtime_error("VirtualAlloc2 failed: " + std::to_string(GetLastError()));
+    if (reinterpret_cast<std::uintptr_t>(p) % (2*MiB) != 0) {
+        VirtualFree(p, 0, MEM_RELEASE);
+        throw std::runtime_error("VirtualAlloc2 base is not 2 MiB aligned");
+    }
+    return p;
+}
+
+class ProbeBuffer final : public MemcpyBuffer {
+    CUcontext ctx_;
+    Allocation mode_;
+    void* host_ = nullptr;
+    bool registered_ = false;
+    void cleanup() noexcept {
+        cuCtxSetCurrent(ctx_);
+        CUresult r = CUDA_SUCCESS;
+        if (mode_ == Allocation::Device) {
+            if (buffer) r = cuMemFree(reinterpret_cast<CUdeviceptr>(buffer));
+        } else if (mode_ == Allocation::SharedCached) {
+            if (registered_) r = cuMemHostUnregister(host_);
+            // Do not release still-registered pages if unregister failed.
+            if (r == CUDA_SUCCESS && host_ && !VirtualFree(host_, 0, MEM_RELEASE))
+                std::cerr << "Warning: VirtualFree failed: " << GetLastError() << '\n';
+        } else if (host_) {
+            r = cuMemFreeHost(host_);
+        }
+        if (r != CUDA_SUCCESS) std::cerr << "Warning: CUDA buffer release returned " << r << '\n';
+        buffer = nullptr;
+        host_ = nullptr;
+        registered_ = false;
+    }
+public:
+    ProbeBuffer(size_t bytes, CUcontext ctx, Allocation mode = Allocation::Device)
+        : MemcpyBuffer(bytes), ctx_(ctx), mode_(mode) {
+        checkCuda(cuCtxSetCurrent(ctx_), "cuCtxSetCurrent(buffer)");
+        CUdeviceptr ptr = 0;
+        try {
+            if (mode_ == Allocation::Device) {
+                checkCuda(cuMemAlloc(&ptr, bytes), "cuMemAlloc(buffer)");
+                buffer = reinterpret_cast<void*>(ptr);
+                checkCuda(cuMemsetD8(ptr, 0x5a, bytes), "cuMemsetD8(buffer)");
+                checkCuda(cuCtxSynchronize(), "cuCtxSynchronize(buffer)");
+            } else {
+                if (mode_ == Allocation::SharedCached) {
+                    if (bytes % (2*MiB)) throw std::runtime_error("Registered buffer size must be 2 MiB aligned");
+                    host_ = allocateAlignedHost(bytes);
+                    std::cerr << "UMA: VirtualAlloc2 succeeded (" << bytes / MiB
+                              << " MiB, 2 MiB aligned)\n";
+                    // Commit/touch pages before registration. This is not a timed copy.
+                    std::memset(host_, 0x5a, bytes);
+                    std::cerr << "UMA: registering shared cached buffer via cuMemHostRegister\n";
+                    checkCuda(cuMemHostRegister(host_, bytes, CU_MEMHOSTREGISTER_DEVICEMAP), "cuMemHostRegister");
+                    registered_ = true;
+                    std::cerr << "UMA: cuMemHostRegister succeeded\n";
+                } else {
+                    checkCuda(cuMemHostAlloc(&host_, bytes, CU_MEMHOSTALLOC_DEVICEMAP), "cuMemHostAlloc");
+                    std::memset(host_, 0x5a, bytes);
+                }
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                checkCuda(cuMemHostGetDevicePointer(&ptr, host_, 0), "cuMemHostGetDevicePointer");
+                buffer = reinterpret_cast<void*>(ptr);
+            }
+        } catch (...) { cleanup(); throw; }
+    }
+    ~ProbeBuffer() override { cleanup(); }
+    ProbeBuffer(const ProbeBuffer&) = delete;
+    int getBufferIdx() const override { return 0; }
+    CUcontext getPrimaryCtx() const override { return ctx_; }
+    std::string getBufferString() const override { return allocationName(mode_); }
+    bool isDeviceMemory() const override { return mode_ == Allocation::Device; }
+    void* hostPointer() const { return host_; }
+};
+
+// Reuse exactly the upstream measured kernels and verification. For mapped
+// host buffers initialize their CPU VA with the identical upstream read/write
+// pattern outside the timed interval. Avoid assuming HtoD/memset accept all
+// registered host pointer variants. No CPU writes while a GPU kernel runs.
+template<class Base>
+class MappedReadInitiator final : public Base {
+public:
+    void memsetPattern(MemcpyDispatchInfo& info) const override {
+        const auto* src = dynamic_cast<const ProbeBuffer*>(info.srcBuffers.at(0));
+        if (info.srcBuffers.size() != 1 || !src || !src->hostPointer()) {
+            Base::memsetPattern(info);
+            return;
+        }
+        checkCuda(cuCtxSetCurrent(info.contexts.at(0)), "mapped read context");
+        checkCuda(cuStreamSynchronize(info.streams.at(0)), "mapped read init sync");
+        info.verificationBuffers.clear();
+        info.verificationSizes.clear();
+        auto* values = static_cast<uint4*>(src->hostPointer());
+        for (size_t j = 0; j < src->getBufferSize()/sizeof(uint4); ++j) {
+            const auto n = static_cast<unsigned int>(j);
+            values[j] = uint4{n, n + 0x12345678u, n + 0xABCDEF01u, n + 0xDEADBEEFu};
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+};
+class MappedWriteInitiator final : public MemcpyInitiatorSMWriteOnly {
+public:
+    void memsetPattern(MemcpyDispatchInfo& info) const override {
+        const auto* dst = dynamic_cast<const ProbeBuffer*>(info.dstBuffers.at(0));
+        if (info.dstBuffers.size() != 1 || !dst || !dst->hostPointer()) {
+            MemcpyInitiatorSMWriteOnly::memsetPattern(info);
+            return;
+        }
+        checkCuda(cuCtxSetCurrent(info.contexts.at(0)), "mapped write context");
+        checkCuda(cuStreamSynchronize(info.streams.at(0)), "mapped write init sync");
+        std::memset(dst->hostPointer(), 0xff, dst->getBufferSize());
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+};
+
+struct SystemMemory {
+    U64 commit, limit, available, cudaFree;
+};
+SystemMemory systemMemory() {
+    PERFORMANCE_INFORMATION p{};
+    p.cb = sizeof(p);
+    if (!GetPerformanceInfo(&p, sizeof(p))) throw std::runtime_error("GetPerformanceInfo failed");
+    size_t freeBytes = 0, totalBytes = 0;
+    checkCuda(cuMemGetInfo(&freeBytes, &totalBytes), "cuMemGetInfo");
+    return {U64(p.CommitTotal) * p.PageSize, U64(p.CommitLimit) * p.PageSize,
+            U64(p.PhysicalAvailable) * p.PageSize, U64(freeBytes)};
+}
+std::string guard(const SystemMemory& s, U64 next, unsigned pct) {
+    if (s.limit == 0 || s.commit > s.limit) return "invalid_commit";
+    if (next > s.limit - s.commit ||
+        (static_cast<long double>(s.commit) + next) * 100 > static_cast<long double>(s.limit) * pct)
+        return "commit_ceiling";
+    if (s.limit - s.commit < reserve || next > s.limit - s.commit - reserve) return "commit_reserve";
+    if (s.available < reserve || next > s.available - reserve) return "physical_reserve";
+    if (s.cudaFree < cudaReserve || next > s.cudaFree - cudaReserve) return "cuda_reserve";
+    return {};
+}
+void requireBudget(U64 next, unsigned pct) {
+    auto reason = guard(systemMemory(), next, pct);
+    if (!reason.empty()) throw std::runtime_error("Guard: " + reason);
+}
+
+struct Segments { U64 dedicated, shared; };
+class SegmentCounters {
+    PDH_HQUERY query_ = nullptr;
+    PDH_HCOUNTER dedicated_ = nullptr, shared_ = nullptr;
+    std::wstring prefix_;
+    static std::wstring lower(std::wstring s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) {return static_cast<wchar_t>(std::towlower(c));});
+        return s;
+    }
+    U64 value(PDH_HCOUNTER c) const {
+        DWORD bytes = 0, count = 0;
+        PDH_STATUS r = PdhGetFormattedCounterArrayW(c, PDH_FMT_LARGE | PDH_FMT_NOSCALE | PDH_FMT_NOCAP100,
+                                                    &bytes, &count, nullptr);
+        if (r != PDH_MORE_DATA || bytes == 0) throw std::runtime_error("WDDM GPU counter array unavailable");
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            // uint64_t storage provides alignment for native counter records.
+            std::vector<U64> storage((bytes + sizeof(U64)-1) / sizeof(U64));
+            auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(storage.data());
+            r = PdhGetFormattedCounterArrayW(c, PDH_FMT_LARGE | PDH_FMT_NOSCALE | PDH_FMT_NOCAP100,
+                                             &bytes, &count, items);
+            if (r == PDH_MORE_DATA) continue;
+            checkPdh(r, "PdhGetFormattedCounterArrayW");
+            U64 total = 0;
+            unsigned matches = 0;
+            for (DWORD i = 0; i < count; ++i) {
+                if (!items[i].szName || lower(items[i].szName).rfind(prefix_, 0) != 0) continue;
+                auto& v = items[i].FmtValue;
+                if ((v.CStatus != PDH_CSTATUS_VALID_DATA && v.CStatus != PDH_CSTATUS_NEW_DATA) || v.largeValue < 0)
+                    throw std::runtime_error("Invalid WDDM memory counter for current PID/LUID");
+                total += static_cast<U64>(v.largeValue);
+                ++matches;
+            }
+            if (!matches) throw std::runtime_error("No WDDM counter matched current PID and CUDA adapter LUID");
+            return total;
+        }
+        throw std::runtime_error("WDDM counter array changed during collection");
+    }
+public:
+    explicit SegmentCounters(CUdevice dev) {
+        char luid[8]{};
+        unsigned int nodeMask = 0;
+        checkCuda(cuDeviceGetLuid(luid, &nodeMask, dev), "cuDeviceGetLuid");
+        std::uint32_t low = 0, high = 0;
+        std::memcpy(&low, luid, 4);
+        std::memcpy(&high, luid + 4, 4);
+        std::wostringstream p;
+        p << L"pid_" << GetCurrentProcessId() << L"_luid_0x" << std::hex << std::setfill(L'0')
+          << std::setw(8) << high << L"_0x" << std::setw(8) << low << L"_phys_";
+        prefix_ = lower(p.str());
+        std::cerr << "WDDM process instance prefix: " << std::string(prefix_.begin(), prefix_.end()) << "*\n";
+        checkPdh(PdhOpenQueryW(nullptr, 0, &query_), "PdhOpenQueryW");
+        try {
+            checkPdh(PdhAddEnglishCounterW(query_, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &dedicated_), "Dedicated Usage");
+            checkPdh(PdhAddEnglishCounterW(query_, L"\\GPU Process Memory(*)\\Shared Usage", 0, &shared_), "Shared Usage");
+        } catch (...) { PdhCloseQuery(query_); query_ = nullptr; throw; }
+    }
+    ~SegmentCounters() { if (query_) PdhCloseQuery(query_); }
+    SegmentCounters(const SegmentCounters&) = delete;
+    Segments sample() const {
+        // Retry provider startup / delayed instance creation, but never substitute zero for missing data.
+        int valid = 0;
+        for (int retry = 0; retry < 6; ++retry) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            try {
+                checkPdh(PdhCollectQueryData(query_), "PdhCollectQueryData");
+                Segments result{value(dedicated_), value(shared_)};
+                if (++valid == 2) return result;
+            } catch (...) { valid = 0; if (retry == 5) throw; }
+        }
+        throw std::runtime_error("WDDM counters unavailable");
+    }
+};
+
+struct Recorder {
+    std::ofstream& csv;
+    SegmentCounters& counters;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    Segments row(const char* phase, U64 pressure, U64 bytes, const char* metric = "",
+                 double bw = -1, double cv = -1, const std::string& note = "") {
+        auto seg = counters.sample();
+        auto s = systemMemory();
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+        csv << ms << ',' << GetCurrentProcessId() << ',' << phase << ',' << pressure/MiB << ',' << bytes << ',' << metric << ',';
+        if (bw >= 0) csv << bw;
+        csv << ',';
+        if (cv >= 0) csv << cv;
+        csv << ',' << seg.dedicated << ',' << seg.shared << ',' << s.commit << ',' << s.limit << ',' << s.available << ',' << s.cudaFree << ',' << note << '\n';
+        csv.flush();
+        if (!csv) throw std::runtime_error("CSV write failed");
+        std::cerr << phase << " " << metric << " pressure=" << pressure/MiB << " MiB dedicated=" << double(seg.dedicated)/GiB
+                  << " shared=" << double(seg.shared)/GiB << " commit=" << double(s.commit)*100/s.limit << "%";
+        if (bw >= 0) std::cerr << " bandwidth=" << bw << " GB/s";
+        if (!note.empty()) std::cerr << " " << note;
+        std::cerr << '\n';
+        return seg;
+    }
+};
+
+void measure(Recorder& log, const char* phase, U64 pressure, ProbeBuffer& b, ProbeBuffer& scratch,
+             unsigned pct, int metric) {
+    const char* name = metric == 0 ? "sm_read" : metric == 1 ? "tma_read" : "sm_write";
+    log.row(phase, pressure, b.getBufferSize(), name, -1, -1, "before");
+    // Upstream device read initialization allocates a full-size pinned staging buffer.
+    requireBudget(b.getBufferSize() + margin, pct);
+    std::unique_ptr<MemcpyInitiator> initiator;
+    if (b.hostPointer()) {
+        if (metric == 0) initiator = std::make_unique<MappedReadInitiator<MemcpyInitiatorSMReadOnly>>();
+        else if (metric == 1) initiator = std::make_unique<MappedReadInitiator<MemcpyInitiatorTMAReadOnly>>();
+        else initiator = std::make_unique<MappedWriteInitiator>();
+    } else {
+        if (metric == 0) initiator = std::make_unique<MemcpyInitiatorSMReadOnly>();
+        else if (metric == 1) initiator = std::make_unique<MemcpyInitiatorTMAReadOnly>();
+        else initiator = std::make_unique<MemcpyInitiatorSMWriteOnly>();
+    }
+    double bw = -1, cv = -1;
+    {
+        // Upstream MemcpyOperation owns the initiator and computes median GB/s.
+        MemcpyOperation op(gSettings.loopCount, initiator.release());
+        bw = metric == 2 ? op.doMemcpy(scratch, b) : op.doMemcpy(b, scratch);
+        cv = op.worstCoefficientOfVariation();
+    }
+    auto reason = guard(systemMemory(), 0, pct);
+    if (!std::isfinite(bw) || bw <= 0) throw std::runtime_error("Invalid upstream bandwidth result");
+    log.row(phase, pressure, b.getBufferSize(), name, bw, cv, reason.empty() ? "after" : "guard_" + reason);
+    if (!reason.empty()) throw std::runtime_error("Guard after measurement: " + reason);
+    requireBudget(0, pct);
+}
+}
+
+int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, std::uint32_t pct, bool direct, bool directTma) {
+    // Hard caps: no default pressure; explicit user cap, small chunks and no policy escalation.
+    if (bufferMiB < 64 || bufferMiB > 1024 || pressureMiB > 32768 || pct < 60 || pct > 85 ||
+        gSettings.averageLoopCount < 1 || gSettings.averageLoopCount > 10 ||
+        gSettings.loopCount < 1 || gSettings.loopCount > 32 || gSettings.skipVerification || gSettings.useMean) {
+        std::cerr << "UMA: buffer 64..1024 MiB; pressure 0..32768 MiB; commit 60..85%; samples 1..10; loops 1..32; verification and median required.\n";
+        return 1;
+    }
+    if ((direct && (bufferMiB % 2 || pressureMiB != 0)) || (directTma && !direct)) {
+        std::cerr << "UMA direct mode requires even MiB, zero pressure, and --uma-direct for TMA.\n";
+        return 1;
+    }
+    if (deviceCount != 1 || gSettings.bounceBufferConfComputeEnabled) {
+        std::cerr << "UMA requires a single CUDA device without encrypted bounce buffers.\n";
+        return 1;
+    }
+    if (std::ifstream(csvPath).good()) {
+        std::cerr << "Refusing to overwrite existing CSV: " << csvPath << '\n';
+        return 1;
+    }
+    std::ofstream csv(csvPath);
+    if (!csv) { std::cerr << "Cannot open CSV: " << csvPath << '\n'; return 1; }
+    csv.imbue(std::locale::classic());
+    csv << std::setprecision(12);
+    csv << "elapsed_ms,pid,phase,pressure_mib,buffer_bytes,metric,bandwidth_gbs,cv,dedicated_bytes,shared_bytes,commit_bytes,commit_limit_bytes,available_bytes,cuda_free_bytes,note\n";
+    csv.flush();
+    try {
+        CUdevice dev;
+        checkCuda(cuDeviceGet(&dev, 0), "cuDeviceGet");
+        char name[256]{};
+        checkCuda(cuDeviceGetName(name, sizeof(name), dev), "cuDeviceGetName");
+        if (std::string(name).find("RTX Spark") == std::string::npos)
+            throw std::runtime_error("Experimental mode is restricted to RTX Spark");
+        PrimaryContext primary(dev);
+        const U64 size = bufferMiB * MiB;
+        requireBudget(2*size + margin + 4*MiB, pct);
+        // Keep a tiny scratch/context allocation alive so process counters exist before A.
+        ProbeBuffer scratch(4*MiB, primary.ctx);
+        SegmentCounters counters(dev);
+        Recorder log{csv, counters};
+        if (direct) {
+            std::cerr << "UMA v2 direct allocation comparison (no pressure).\n";
+            int canMap = 0, canRegister = 0, major = 0;
+            checkCuda(cuDeviceGetAttribute(&canMap, CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY, dev), "CAN_MAP_HOST_MEMORY");
+            checkCuda(cuDeviceGetAttribute(&canRegister, CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED, dev), "HOST_REGISTER_SUPPORTED");
+            checkCuda(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "COMPUTE_CAPABILITY_MAJOR");
+            if (!canMap || !canRegister) throw std::runtime_error("Mapped/registered host memory not supported on this device");
+            if (directTma && major < 9) throw std::runtime_error("TMA requires compute capability >= 9");
+            const Allocation modes[] = {Allocation::Device, Allocation::SharedCached, Allocation::SharedUncached};
+            const std::vector<int> metrics = directTma ? std::vector<int>{0, 1, 2} : std::vector<int>{0, 2};
+            // Prime all requested operations and paths before recording allocation deltas.
+            // TMA first-use overhead in v1 was ~870 MiB; budget conservatively.
+            requireBudget(2*64*MiB + (directTma ? 1280*MiB : 0) + margin, pct);
+            for (auto mode : modes) {
+                auto phase = std::string("warmup_") + allocationName(mode);
+                requireBudget(2*64*MiB + margin, pct);
+                ProbeBuffer warm(64*MiB, primary.ctx, mode);
+                for (int m : metrics) measure(log, phase.c_str(), 0, warm, scratch, pct, m);
+            }
+            log.row("warmup_complete", 0, 0);
+            // Hold the three equal-sized allocations together, with a full-size
+            // staging allowance for the upstream device read plus safety margin.
+            requireBudget(4*size + margin, pct);
+            std::vector<std::unique_ptr<ProbeBuffer>> buffers;
+            for (auto mode : modes) {
+                std::string key = allocationName(mode);
+                auto before = log.row(("before_alloc_"+key).c_str(), 0, size);
+                requireBudget(size + size + margin, pct);
+                buffers.push_back(std::make_unique<ProbeBuffer>(size, primary.ctx, mode));
+                requireBudget(0, pct);
+                auto after = log.row(("after_alloc_"+key).c_str(), 0, size);
+                std::cerr << key << " allocation delta: dedicated="
+                          << (double(after.dedicated)-double(before.dedicated))/MiB
+                          << " MiB shared=" << (double(after.shared)-double(before.shared))/MiB << " MiB\n";
+            }
+            // Forward/reverse order for every metric: A B C C B A. All three
+            // remain allocated, no added memory pressure, same measured kernel.
+            for (int m : metrics) {
+                for (int round = 0; round < 2; ++round) {
+                    for (int k = 0; k < 3; ++k) {
+                        int j = round == 0 ? k : 2-k;
+                        auto phase = std::string(allocationName(modes[j])) + "_round_" + std::to_string(round+1);
+                        measure(log, phase.c_str(), 0, *buffers[j], scratch, pct, m);
+                    }
+                }
+            }
+            for (int j = 2; j >= 0; --j) {
+                std::string key = allocationName(modes[j]);
+                log.row(("before_release_"+key).c_str(), 0, size);
+                buffers[j].reset();
+                log.row(("after_release_"+key).c_str(), 0, size);
+            }
+            log.row("complete", 0, 0);
+            std::cerr << "UMA direct experiment completed. Allocation names indicate API, not proven residency/cache hit rate. CSV: " << csvPath << '\n';
+            return 0;
+        }
+        log.row("before_a", 0, size);
+        requireBudget(size + margin, pct);
+        auto a = std::make_unique<ProbeBuffer>(size, primary.ctx);
+        requireBudget(0, pct);
+        log.row("after_a", 0, size);
+        for (int m = 0; m < 3; ++m) measure(log, "a_baseline", 0, *a, scratch, pct, m);
+        auto anchor = log.row("before_pressure", 0, size);
+        std::vector<std::unique_ptr<ProbeBuffer>> filler;
+        U64 held = 0;
+        const U64 requested = pressureMiB * MiB;
+        std::string stop = "requested_cap";
+        while (held < requested) {
+            U64 chunk = (std::min)(256*MiB, requested-held);
+            // Reserve B and upstream verification overhead before every filler allocation.
+            auto reason = guard(systemMemory(), chunk + size + margin, pct);
+            if (!reason.empty()) { stop = reason; break; }
+            try {
+                filler.push_back(std::make_unique<ProbeBuffer>(chunk, primary.ctx));
+            } catch (const std::exception& e) {
+                std::cerr << "Pressure allocation stopped: " << e.what() << '\n';
+                stop = "allocation_failed"; break;
+            }
+            held += chunk;
+            requireBudget(0, pct);
+            auto now = log.row("pressure", held, 0);
+            requireBudget(0, pct);
+            // Stop once shared usage visibly grows; no need to consume the full cap.
+            if (now.shared > anchor.shared && now.shared-anchor.shared >= 128*MiB) {
+                stop = "shared_growth_observed"; break;
+            }
+        }
+        log.row("before_b", held, size, "", -1, -1, stop);
+        requireBudget(size + margin, pct);
+        auto b = std::make_unique<ProbeBuffer>(size, primary.ctx);
+        requireBudget(0, pct);
+        log.row("after_b", held, size);
+        requireBudget(0, pct);
+        // Alternate order across metrics. Both buffers exist in the same CUDA context.
+        for (int m = 0; m < 3; ++m) {
+            if (m % 2 == 0) {
+                measure(log, "a_paired", held, *a, scratch, pct, m);
+                measure(log, "b_paired", held, *b, scratch, pct, m);
+            } else {
+                measure(log, "b_paired", held, *b, scratch, pct, m);
+                measure(log, "a_paired", held, *a, scratch, pct, m);
+            }
+        }
+        b.reset();
+        log.row("after_b_release", held, size);
+        filler.clear();
+        log.row("after_pressure_release", 0, size);
+        for (int m = 0; m < 3; ++m) measure(log, "a_recovery", 0, *a, scratch, pct, m);
+        a.reset();
+        log.row("complete", 0, 0);
+        std::cerr << "UMA experiment completed; A/B are allocation-order labels, not verified buffer residency. CSV: " << csvPath << '\n';
+        return 0;
+    } catch (const std::exception& e) {
+        // Buffers are destroyed on stack unwind; process exit reclaims any remaining allocations.
+        std::cerr << "UMA experiment stopped: " << e.what() << " (partial CSV: " << csvPath << ")\n";
+        return 1;
+    }
+}
