@@ -70,7 +70,7 @@ existing CSV. The ordinary JSON output format is not used for this mode.
 
 NVIDIA background: https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/latest/uma/umacuda.html
 
-This first implementation has not been compiled or exercised on Windows ARM64.
+v1 and v2.1 have been compiled and exercised on RTX Spark N1X / Windows ARM64 (CUDA 13.5, driver 621.40).
 Copy and pointer-chase/page-stride latency are intentionally deferred until the
 allocation/telemetry experiment is validated.
 
@@ -119,6 +119,48 @@ Direct mode rejects nonzero pressure. The v1 guards remain, plus a full-size
 staging allowance and a projected 1280 MiB TMA first-use margin. Actual driver
 resource use can exceed estimates; upstream CUDA assertions may terminate.
 Use a fresh CSV path each run. SM read/write are the first smoke test; TMA
-mapped-pointer support must be verified separately. All v2 Windows ARM64
-compilation and execution are pending physical-device validation. No claim
-of actual Shared performance before reading the new results.
+mapped-pointer support must be verified separately. v2.1 direct SM read/write and TMA read have been exercised on N1X at 64–256 MiB; the 512 MiB run was incomplete. Do not equate these host-backed paths with GPU-exclusive spillover.
+
+
+## v2.2: GPU-exclusive spillover evidence
+
+The allocation-order path now prioritizes a valid comparison, not filling
+memory. Omit --uma-direct. Target buffers and filler use cuMemAlloc and GPU
+touch; no host registration substitutes for spillover. Prime all operations
+before recording placement snapshots.
+
+- A must have a dedicated-dominant allocation increment; B must have a
+  shared-dominant increment. Dominance means the expected increment is within
+  10% of the buffer size and the absolute change in the other segment is at
+  most 10% of the size. Mixed or unknown deltas are not valid comparisons.
+- Pressure uses bounded 256 MiB or smaller chunks. Stop at >=128 MiB process
+  shared growth, a guard or the cap. Reserve B AND full read staging space.
+- If evidence passes, measure ABBA for each metric under the same pressure.
+  Check process counters before and after each operation against paired anchor.
+- Check B release while filler remains, then A release after recovery.
+  A complete row means aggregate deltas and paired snapshots agree, not
+  proof of individual pointer residency or absence of hidden migrations.
+- Exit 2: spillover_not_observed or spillover_inconclusive. Exit 1: error.
+  Exit 0: complete. Partial CSV is diagnostic, not a validated pair.
+- New CSV columns: optional WDDM adapter-wide memory, NVML GPU utilization,
+  SM clock and power (mW). Blank means unavailable; snapshots are outside the
+  timed operation, not interval averages. Recoverable errors get a CSV row.
+  Fatal upstream assertions may bypass it.
+- Keep the existing conservative measurement guard, 85% maximum commit ceiling,
+  8 GiB physical/commit reserves, 2 GiB CUDA reserve and 32 GiB pressure cap.
+  No OS/page-file settings are changed.
+
+ARM64 Developer CMD, start with a small buffer and bounded pressure:
+
+~~~bat
+cmake --build build-arm64-uma --parallel 4
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-spillover-128-8g.csv -b 128 -i 5 --uma-pressure-mib 8192 --uma-commit-limit 85
+~~~
+
+Do not raise the commit ceiling to force a result. If the guard prevents
+crossing the boundary, preserve the CSV. Try a safe naturally higher dedicated
+load or a planned, separately authorized idle-machine experiment. No existing
+model is closed; active workloads may suffer contention. V2.2 has not been
+compiled or run on Windows ARM64. Random access/page-stride latency is deferred.
+NVIDIA documents non-configurable placement and smaller shared pages:
+https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/latest/uma/umacuda.html

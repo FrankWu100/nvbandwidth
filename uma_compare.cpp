@@ -28,6 +28,8 @@
 #include "common.h"
 #include "memcpy.h"
 #include "uma_compare.h"
+#include "uma_evidence.h"
+#include <optional>
 
 namespace {
 using U64 = std::uint64_t;
@@ -260,16 +262,26 @@ void requireBudget(U64 next, unsigned pct) {
     if (!reason.empty()) throw std::runtime_error("Guard: " + reason);
 }
 
-struct Segments { U64 dedicated, shared; };
+struct Segments {
+    U64 dedicated, shared;
+    std::optional<U64> adapterDedicated, adapterShared;
+};
+uma::Evidence evidence(const Segments& before, const Segments& after, U64 bytes) {
+    return uma::classify(before.dedicated, before.shared, after.dedicated, after.shared, bytes);
+}
+bool stablePair(const Segments& anchor, const Segments& now, U64 bytes) {
+    return uma::stable(anchor.dedicated, anchor.shared, now.dedicated, now.shared, bytes);
+}
 class SegmentCounters {
     PDH_HQUERY query_ = nullptr;
     PDH_HCOUNTER dedicated_ = nullptr, shared_ = nullptr;
-    std::wstring prefix_;
+    PDH_HCOUNTER adapterDedicated_ = nullptr, adapterShared_ = nullptr;
+    std::wstring prefix_, adapterPrefix_;
     static std::wstring lower(std::wstring s) {
         std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) {return static_cast<wchar_t>(std::towlower(c));});
         return s;
     }
-    U64 value(PDH_HCOUNTER c) const {
+    U64 value(PDH_HCOUNTER c, const std::wstring& prefix) const {
         DWORD bytes = 0, count = 0;
         PDH_STATUS r = PdhGetFormattedCounterArrayW(c, PDH_FMT_LARGE | PDH_FMT_NOSCALE | PDH_FMT_NOCAP100,
                                                     &bytes, &count, nullptr);
@@ -285,7 +297,7 @@ class SegmentCounters {
             U64 total = 0;
             unsigned matches = 0;
             for (DWORD i = 0; i < count; ++i) {
-                if (!items[i].szName || lower(items[i].szName).rfind(prefix_, 0) != 0) continue;
+                if (!items[i].szName || lower(items[i].szName).rfind(prefix, 0) != 0) continue;
                 auto& v = items[i].FmtValue;
                 if ((v.CStatus != PDH_CSTATUS_VALID_DATA && v.CStatus != PDH_CSTATUS_NEW_DATA) || v.largeValue < 0)
                     throw std::runtime_error("Invalid WDDM memory counter for current PID/LUID");
@@ -309,11 +321,17 @@ public:
         p << L"pid_" << GetCurrentProcessId() << L"_luid_0x" << std::hex << std::setfill(L'0')
           << std::setw(8) << high << L"_0x" << std::setw(8) << low << L"_phys_";
         prefix_ = lower(p.str());
+        adapterPrefix_ = prefix_.substr(prefix_.find(L"luid_"));
         std::cerr << "WDDM process instance prefix: " << std::string(prefix_.begin(), prefix_.end()) << "*\n";
         checkPdh(PdhOpenQueryW(nullptr, 0, &query_), "PdhOpenQueryW");
         try {
             checkPdh(PdhAddEnglishCounterW(query_, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &dedicated_), "Dedicated Usage");
             checkPdh(PdhAddEnglishCounterW(query_, L"\\GPU Process Memory(*)\\Shared Usage", 0, &shared_), "Shared Usage");
+            // Supplemental adapter counters; unavailable data must stay blank.
+            if (PdhAddEnglishCounterW(query_, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &adapterDedicated_) != ERROR_SUCCESS)
+                adapterDedicated_ = nullptr;
+            if (PdhAddEnglishCounterW(query_, L"\\GPU Adapter Memory(*)\\Shared Usage", 0, &adapterShared_) != ERROR_SUCCESS)
+                adapterShared_ = nullptr;
         } catch (...) { PdhCloseQuery(query_); query_ = nullptr; throw; }
     }
     ~SegmentCounters() { if (query_) PdhCloseQuery(query_); }
@@ -325,17 +343,36 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             try {
                 checkPdh(PdhCollectQueryData(query_), "PdhCollectQueryData");
-                Segments result{value(dedicated_), value(shared_)};
-                if (++valid == 2) return result;
+                Segments result{value(dedicated_, prefix_), value(shared_, prefix_), {}, {}};
+                if (++valid == 2) {
+                    try { if (adapterDedicated_) result.adapterDedicated = value(adapterDedicated_, adapterPrefix_); } catch (...) {}
+                    try { if (adapterShared_) result.adapterShared = value(adapterShared_, adapterPrefix_); } catch (...) {}
+                    return result;
+                }
             } catch (...) { valid = 0; if (retry == 5) throw; }
         }
         throw std::runtime_error("WDDM counters unavailable");
     }
 };
 
+std::string csvField(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += '"';
+        out += (c == '\n' || c == '\r') ? ' ' : c;
+    }
+    return out + '"';
+}
+
 struct Recorder {
     std::ofstream& csv;
     SegmentCounters& counters;
+    nvmlDevice_t nvml = nullptr;
+    void attachTelemetry(CUdevice dev) {
+        char pci[64]{};
+        if (cuDeviceGetPCIBusId(pci, sizeof(pci), dev) == CUDA_SUCCESS &&
+            nvmlDeviceGetHandleByPciBusId(pci, &nvml) != NVML_SUCCESS) nvml = nullptr;
+    }
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     Segments row(const char* phase, U64 pressure, U64 bytes, const char* metric = "",
                  double bw = -1, double cv = -1, const std::string& note = "") {
@@ -346,11 +383,26 @@ struct Recorder {
         if (bw >= 0) csv << bw;
         csv << ',';
         if (cv >= 0) csv << cv;
-        csv << ',' << seg.dedicated << ',' << seg.shared << ',' << s.commit << ',' << s.limit << ',' << s.available << ',' << s.cudaFree << ',' << note << '\n';
+        csv << ',' << seg.dedicated << ',' << seg.shared << ',' << s.commit << ',' << s.limit << ',' << s.available << ',' << s.cudaFree << ',' << csvField(note);
+        csv << ',';
+        if (seg.adapterDedicated) csv << *seg.adapterDedicated;
+        csv << ',';
+        if (seg.adapterShared) csv << *seg.adapterShared;
+        nvmlUtilization_t util{};
+        unsigned int clock = 0, power = 0;
+        csv << ',';
+        if (nvml && nvmlDeviceGetUtilizationRates(nvml, &util) == NVML_SUCCESS) csv << util.gpu;
+        csv << ',';
+        if (nvml && nvmlDeviceGetClockInfo(nvml, NVML_CLOCK_SM, &clock) == NVML_SUCCESS) csv << clock;
+        csv << ',';
+        if (nvml && nvmlDeviceGetPowerUsage(nvml, &power) == NVML_SUCCESS) csv << power;
+        csv << '\n';
         csv.flush();
         if (!csv) throw std::runtime_error("CSV write failed");
         std::cerr << phase << " " << metric << " pressure=" << pressure/MiB << " MiB dedicated=" << double(seg.dedicated)/GiB
                   << " shared=" << double(seg.shared)/GiB << " commit=" << double(s.commit)*100/s.limit << "%";
+        if (seg.adapterDedicated) std::cerr << " adapter_dedicated=" << double(*seg.adapterDedicated)/GiB << " GiB";
+        if (seg.adapterShared) std::cerr << " adapter_shared=" << double(*seg.adapterShared)/GiB << " GiB";
         if (bw >= 0) std::cerr << " bandwidth=" << bw << " GB/s";
         if (!note.empty()) std::cerr << " " << note;
         std::cerr << '\n';
@@ -358,10 +410,11 @@ struct Recorder {
     }
 };
 
-void measure(Recorder& log, const char* phase, U64 pressure, ProbeBuffer& b, ProbeBuffer& scratch,
+struct MeasurementSegments { Segments before, after; };
+MeasurementSegments measure(Recorder& log, const char* phase, U64 pressure, ProbeBuffer& b, ProbeBuffer& scratch,
              unsigned pct, int metric) {
     const char* name = metric == 0 ? "sm_read" : metric == 1 ? "tma_read" : "sm_write";
-    log.row(phase, pressure, b.getBufferSize(), name, -1, -1, "before");
+    auto before = log.row(phase, pressure, b.getBufferSize(), name, -1, -1, "before");
     // Upstream device read initialization allocates a full-size pinned staging buffer.
     requireBudget(b.getBufferSize() + margin, pct);
     std::unique_ptr<MemcpyInitiator> initiator;
@@ -383,9 +436,10 @@ void measure(Recorder& log, const char* phase, U64 pressure, ProbeBuffer& b, Pro
     }
     auto reason = guard(systemMemory(), 0, pct);
     if (!std::isfinite(bw) || bw <= 0) throw std::runtime_error("Invalid upstream bandwidth result");
-    log.row(phase, pressure, b.getBufferSize(), name, bw, cv, reason.empty() ? "after" : "guard_" + reason);
+    auto after = log.row(phase, pressure, b.getBufferSize(), name, bw, cv, reason.empty() ? "after" : "guard_" + reason);
     if (!reason.empty()) throw std::runtime_error("Guard after measurement: " + reason);
     requireBudget(0, pct);
+    return {before, after};
 }
 }
 
@@ -413,7 +467,7 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
     if (!csv) { std::cerr << "Cannot open CSV: " << csvPath << '\n'; return 1; }
     csv.imbue(std::locale::classic());
     csv << std::setprecision(12);
-    csv << "elapsed_ms,pid,phase,pressure_mib,buffer_bytes,metric,bandwidth_gbs,cv,dedicated_bytes,shared_bytes,commit_bytes,commit_limit_bytes,available_bytes,cuda_free_bytes,note\n";
+    csv << "elapsed_ms,pid,phase,pressure_mib,buffer_bytes,metric,bandwidth_gbs,cv,dedicated_bytes,shared_bytes,commit_bytes,commit_limit_bytes,available_bytes,cuda_free_bytes,note,adapter_dedicated_bytes,adapter_shared_bytes,gpu_util_pct,sm_clock_mhz,gpu_power_mw\n";
     csv.flush();
     try {
         CUdevice dev;
@@ -429,6 +483,7 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
         ProbeBuffer scratch(4*MiB, primary.ctx);
         SegmentCounters counters(dev);
         Recorder log{csv, counters};
+        log.attachTelemetry(dev);
         if (direct) {
             std::cerr << "UMA v2 direct allocation comparison (no pressure).\n";
             int canMap = 0, canRegister = 0, major = 0;
@@ -485,11 +540,29 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
             std::cerr << "UMA direct experiment completed. Allocation names indicate API, not proven residency/cache hit rate. CSV: " << csvPath << '\n';
             return 0;
         }
-        log.row("before_a", 0, size);
-        requireBudget(size + margin, pct);
+        // Warm all device operations before any placement snapshot.
+        std::cerr << "UMA v2.2 GPU-exclusive spillover experiment.\n";
+        int major = 0;
+        checkCuda(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "COMPUTE_CAPABILITY_MAJOR");
+        if (major < 9) throw std::runtime_error("Spillover TMA requires compute capability >= 9");
+        requireBudget(2*64*MiB + 1280*MiB + margin, pct);
+        {
+            ProbeBuffer warm(64*MiB, primary.ctx);
+            for (int m = 0; m < 3; ++m) measure(log, "warmup_device", 0, warm, scratch, pct, m);
+        }
+        log.row("warmup_complete", 0, 0);
+        requireBudget(2*size + margin, pct);
+        auto beforeA = log.row("before_a", 0, size);
         auto a = std::make_unique<ProbeBuffer>(size, primary.ctx);
         requireBudget(0, pct);
-        log.row("after_a", 0, size);
+        auto afterA = log.row("after_a", 0, size);
+        auto aEvidence = evidence(beforeA, afterA, size);
+        log.row("a_allocation_evidence", 0, size, "", -1, -1, uma::name(aEvidence));
+        if (aEvidence != uma::Evidence::DedicatedDominant) {
+            a.reset();
+            log.row("spillover_not_observed", 0, 0, "", -1, -1, "initial_a_not_dedicated_dominant");
+            return 2;
+        }
         for (int m = 0; m < 3; ++m) measure(log, "a_baseline", 0, *a, scratch, pct, m);
         auto anchor = log.row("before_pressure", 0, size);
         std::vector<std::unique_ptr<ProbeBuffer>> filler;
@@ -498,12 +571,11 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
         std::string stop = "requested_cap";
         while (held < requested) {
             U64 chunk = (std::min)(256*MiB, requested-held);
-            // Reserve B and upstream verification overhead before every filler allocation.
-            auto reason = guard(systemMemory(), chunk + size + margin, pct);
+            // Reserve B AND the full read staging buffer.
+            auto reason = guard(systemMemory(), chunk + 2*size + margin, pct);
             if (!reason.empty()) { stop = reason; break; }
-            try {
-                filler.push_back(std::make_unique<ProbeBuffer>(chunk, primary.ctx));
-            } catch (const std::exception& e) {
+            try { filler.push_back(std::make_unique<ProbeBuffer>(chunk, primary.ctx)); }
+            catch (const std::exception& e) {
                 std::cerr << "Pressure allocation stopped: " << e.what() << '\n';
                 stop = "allocation_failed"; break;
             }
@@ -511,38 +583,80 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
             requireBudget(0, pct);
             auto now = log.row("pressure", held, 0);
             requireBudget(0, pct);
-            // Stop once shared usage visibly grows; no need to consume the full cap.
             if (now.shared > anchor.shared && now.shared-anchor.shared >= 128*MiB) {
                 stop = "shared_growth_observed"; break;
             }
         }
-        log.row("before_b", held, size, "", -1, -1, stop);
-        requireBudget(size + margin, pct);
+        auto beforeB = log.row("before_b", held, size, "", -1, -1, stop);
+        auto reason = guard(systemMemory(), 2*size + margin, pct);
+        if (!reason.empty()) {
+            filler.clear();
+            a.reset();
+            log.row("spillover_not_observed", 0, 0, "", -1, -1, "b_budget_" + reason);
+            return 2;
+        }
         auto b = std::make_unique<ProbeBuffer>(size, primary.ctx);
         requireBudget(0, pct);
-        log.row("after_b", held, size);
-        requireBudget(0, pct);
-        // Alternate order across metrics. Both buffers exist in the same CUDA context.
-        for (int m = 0; m < 3; ++m) {
-            if (m % 2 == 0) {
-                measure(log, "a_paired", held, *a, scratch, pct, m);
-                measure(log, "b_paired", held, *b, scratch, pct, m);
-            } else {
-                measure(log, "b_paired", held, *b, scratch, pct, m);
-                measure(log, "a_paired", held, *a, scratch, pct, m);
+        auto afterB = log.row("after_b", held, size);
+        auto bEvidence = evidence(beforeB, afterB, size);
+        auto pairedAnchor = log.row("b_allocation_evidence", held, size, "", -1, -1, uma::name(bEvidence));
+        if (bEvidence != uma::Evidence::SharedDominant) {
+            b.reset();
+            log.row("after_b_release", held, size);
+            filler.clear();
+            log.row("after_pressure_release", 0, size);
+            a.reset();
+            log.row("spillover_not_observed", 0, 0, "", -1, -1, std::string("b_") + uma::name(bEvidence) + "_" + stop);
+            std::cerr << "No shared-dominant B increment; no Dedicated/Shared bandwidth pair reported.\n";
+            return 2;
+        }
+
+        // ABBA per metric; same GPU kernels, context and pressure.
+        // Aggregate counter stability is necessary, not sufficient for residency.
+        bool consistent = stablePair(afterB, pairedAnchor, size);
+        for (int m = 0; m < 3 && consistent; ++m) {
+            for (int k = 0; k < 4; ++k) {
+                bool isA = k == 0 || k == 3;
+                const char* phase = isA ? (k == 0 ? "a_paired_round_1" : "a_paired_round_2")
+                                        : (k == 1 ? "b_paired_round_1" : "b_paired_round_2");
+                auto observed = measure(log, phase, held, isA ? *a : *b, scratch, pct, m);
+                if (!stablePair(pairedAnchor, observed.before, size) ||
+                    !stablePair(pairedAnchor, observed.after, size)) {
+                    consistent = false;
+                    log.row("pair_accounting_changed", held, size, "", -1, -1, "aggregate_counter_drift");
+                    break;
+                }
             }
         }
+        auto beforeReleaseB = log.row("before_b_release", held, size);
+        consistent = consistent && stablePair(pairedAnchor, beforeReleaseB, size);
         b.reset();
-        log.row("after_b_release", held, size);
+        auto afterReleaseB = log.row("after_b_release", held, size);
+        auto bRelease = evidence(afterReleaseB, beforeReleaseB, size);
+        log.row("b_release_evidence", held, size, "", -1, -1, uma::name(bRelease));
         filler.clear();
         log.row("after_pressure_release", 0, size);
         for (int m = 0; m < 3; ++m) measure(log, "a_recovery", 0, *a, scratch, pct, m);
+        auto beforeReleaseA = log.row("before_a_release", 0, size);
         a.reset();
-        log.row("complete", 0, 0);
-        std::cerr << "UMA experiment completed; A/B are allocation-order labels, not verified buffer residency. CSV: " << csvPath << '\n';
+        auto afterReleaseA = log.row("after_a_release", 0, size);
+        auto aRelease = evidence(afterReleaseA, beforeReleaseA, size);
+        log.row("a_release_evidence", 0, size, "", -1, -1, uma::name(aRelease));
+        if (!consistent || bRelease != uma::Evidence::SharedDominant || aRelease != uma::Evidence::DedicatedDominant) {
+            log.row("spillover_inconclusive", 0, 0, "", -1, -1, "pair_drift_or_release_mismatch");
+            return 2;
+        }
+        log.row("complete", 0, 0, "", -1, -1, "allocation_and_release_deltas_consistent_not_pointer_residency");
+        std::cerr << "UMA spillover experiment completed; aggregate evidence consistent with A dedicated / B shared, not proof of individual pointer residency. CSV: " << csvPath << '\n';
         return 0;
     } catch (const std::exception& e) {
         // Buffers are destroyed on stack unwind; process exit reclaims any remaining allocations.
+        // Context is gone: leave unavailable counters blank. Fatal upstream
+        // assertions can still bypass this catch.
+        csv << ',' << GetCurrentProcessId() << ",error";
+        for (int column = 4; column <= 14; ++column) csv << ',';
+        csv << ',' << csvField(e.what()) << ",,,,,\n";
+        csv.flush();
         std::cerr << "UMA experiment stopped: " << e.what() << " (partial CSV: " << csvPath << ")\n";
         return 1;
     }
