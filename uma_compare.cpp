@@ -275,9 +275,21 @@ std::string guard(const SystemMemory& s, U64 next, unsigned pct) {
     if (s.cudaFree < cudaReserve || next > s.cudaFree - cudaReserve) return "cuda_reserve";
     return {};
 }
+std::string budgetDetails(const SystemMemory& s, U64 next, unsigned pct) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(2)
+        << "commit_gib=" << double(s.commit)/GiB << ";limit_gib=" << double(s.limit)/GiB
+        << ";commit_pct=" << (s.limit ? double(s.commit)*100/s.limit : 0)
+        << ";ceiling_pct=" << pct << ";available_gib=" << double(s.available)/GiB
+        << ";cuda_free_gib=" << double(s.cudaFree)/GiB << ";next_gib=" << double(next)/GiB
+        << ";commit_ceiling_gap_gib="
+        << (static_cast<double>(s.limit)*pct/100 - double(s.commit) - double(next))/GiB;
+    return out.str();
+}
 void requireBudget(U64 next, unsigned pct) {
-    auto reason = guard(systemMemory(), next, pct);
-    if (!reason.empty()) throw std::runtime_error("Guard: " + reason);
+    const auto s = systemMemory();
+    auto reason = guard(s, next, pct);
+    if (!reason.empty()) throw std::runtime_error("Guard: " + reason + ";" + budgetDetails(s, next, pct));
 }
 
 struct Segments {
@@ -398,6 +410,38 @@ BOOL CALLBACK accumulatePageFile(LPVOID context, PENUM_PAGE_FILE_INFORMATION inf
     return TRUE;
 }
 
+std::optional<U64> pagefileSizeBytes() {
+    PageFiles files;
+    SYSTEM_INFO sys{};
+    GetSystemInfo(&sys);
+    if (!sys.dwPageSize || !EnumPageFilesW(accumulatePageFile, &files)) return {};
+    return files.sizePages * U64(sys.dwPageSize);
+}
+
+// Select a matching pair of names. Never intentionally overwrite either
+// existing file. Concurrent processes normally get distinct PID suffixes.
+bool pathOccupied(const std::string& path) {
+    if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+    const DWORD error = GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return false;
+    throw std::runtime_error("Cannot inspect output path: " + path + "; Win32=" + std::to_string(error));
+}
+std::string chooseCsvPath(const std::string& requested) {
+    if (!pathOccupied(requested) && !pathOccupied(requested + ".paging.csv")) return requested;
+    const auto slash = requested.find_last_of("/\\");
+    const auto dot = requested.find_last_of('.');
+    const bool hasExtension = dot != std::string::npos &&
+                              (slash == std::string::npos || dot > slash);
+    const std::string stem = hasExtension ? requested.substr(0, dot) : requested;
+    const std::string ext = hasExtension ? requested.substr(dot) : ".csv";
+    const std::string suffix = "-" + std::to_string(unixMs()) + "-" + std::to_string(GetCurrentProcessId());
+    for (int i = 0; i < 100; ++i) {
+        const std::string candidate = stem + suffix + (i ? "-" + std::to_string(i) : "") + ext;
+        if (!pathOccupied(candidate) && !pathOccupied(candidate + ".paging.csv")) return candidate;
+    }
+    throw std::runtime_error("Unable to choose unused CSV pair");
+}
+
 class PagingSampler {
     std::ofstream csv_;
     std::mutex mutex_;
@@ -467,7 +511,7 @@ class PagingSampler {
     }
 public:
     explicit PagingSampler(const std::string& path) {
-        if (std::ifstream(path).good()) throw std::runtime_error("Refusing to overwrite paging CSV: " + path);
+        if (pathOccupied(path)) throw std::runtime_error("Refusing to overwrite paging CSV: " + path);
         csv_.open(path);
         if (!csv_) throw std::runtime_error("Cannot open paging CSV: " + path);
         csv_.imbue(std::locale::classic());
@@ -544,6 +588,115 @@ struct Recorder {
     }
 };
 
+
+// Aggregate adapter minus current-process change, not per-PID attribution.
+// Treat sudden large growth as interference; do not chase a moving target.
+bool externalGrowth(const Segments& previous, const Segments& now) {
+    if (!previous.adapterDedicated || !previous.adapterShared ||
+        !now.adapterDedicated || !now.adapterShared) return false;
+    const double oldExternal = double(*previous.adapterDedicated) + double(*previous.adapterShared)
+                             - double(previous.dedicated) - double(previous.shared);
+    const double newExternal = double(*now.adapterDedicated) + double(*now.adapterShared)
+                             - double(now.dedicated) - double(now.shared);
+    return newExternal - oldExternal >= double(2*GiB);
+}
+
+// Stage 1 only: no TMA warmup, no timed operation, no host-memory filler.
+// Verify actual pagefile capacity AND commit limit grew before claiming growth.
+// Keep the same explicit cap and safety reserves. Release before stage 2.
+bool growCommitCapacity(Recorder& log, CUcontext ctx, U64 cap) {
+    const auto initial = systemMemory();
+    const auto initialPagefile = pagefileSizeBytes();
+    if (!initialPagefile || !*initialPagefile) {
+        log.row("pagefile_growth_stopped", 0, 0, "", -1, -1, "pagefile_size_unavailable_or_zero");
+        return false;
+    }
+    auto previous = log.row("pagefile_growth_begin", 0, 0, "", -1, -1,
+        "initial_pagefile_mib=" + std::to_string(*initialPagefile/MiB) + ";" +
+        budgetDetails(initial, 0, growthCeilingPct));
+    std::vector<std::unique_ptr<ProbeBuffer>> filler;
+    U64 held = 0;
+    int waits = 0;
+    bool grown = false;
+    std::string stop = "requested_cap";
+    auto observeGrowth = [&](const SystemMemory& state) -> bool {
+        auto currentPagefile = pagefileSizeBytes();
+        if (!currentPagefile) throw std::runtime_error("Pagefile size telemetry unavailable during growth");
+        if (state.limit > initial.limit && *currentPagefile > *initialPagefile) {
+            log.row("pagefile_growth_confirmed", held, 0, "", -1, -1,
+                "pagefile_before_mib=" + std::to_string(*initialPagefile/MiB) +
+                ";pagefile_after_mib=" + std::to_string(*currentPagefile/MiB) +
+                ";limit_before_mib=" + std::to_string(initial.limit/MiB) +
+                ";limit_after_mib=" + std::to_string(state.limit/MiB));
+            return true;
+        }
+        return false;
+    };
+    for (;;) {
+        auto state = systemMemory();
+        auto reason = guard(state, 0, growthCeilingPct);
+        if (!reason.empty()) { stop = reason + ";" + budgetDetails(state, 0, growthCeilingPct); break; }
+        if (observeGrowth(state)) { grown = true; stop = "confirmed"; break; }
+        if (atLeastCommitBps(state.commit, state.limit, growthTargetBps)) {
+            if (waits >= maxGrowthWaits) { stop = "pagefile_growth_wait_cap"; break; }
+            ++waits;
+            log.row("pagefile_growth_wait", held, 0, "", -1, -1, "attempt=" + std::to_string(waits));
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(growthWaitSeconds);
+            bool resume = false, interrupted = false;
+            while (std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                state = systemMemory();
+                reason = guard(state, 0, growthCeilingPct);
+                if (!reason.empty()) {
+                    stop = reason + ";" + budgetDetails(state, 0, growthCeilingPct);
+                    interrupted = true; break;
+                }
+                const auto now = log.row("pagefile_growth_poll", held, 0);
+                if (externalGrowth(previous, now)) {
+                    stop = "external_gpu_accounting_jump"; interrupted = true; break;
+                }
+                previous = now;
+                if (observeGrowth(state)) { grown = true; stop = "confirmed"; break; }
+                if (!atLeastCommitBps(state.commit, state.limit, growthResumeBps)) {
+                    if (waits < maxGrowthWaits) resume = true;
+                    else stop = "pagefile_growth_wait_cap";
+                    interrupted = true; break;
+                }
+            }
+            if (grown) break;
+            if (resume) {
+                log.row("pagefile_growth_resume_pressure", held, 0);
+                continue;
+            }
+            if (!interrupted) stop = "pagefile_growth_timeout";
+            break;
+        }
+        if (held >= cap) break;
+        U64 step = atLeastCommitBps(state.commit, state.limit, 8800) ? 64*MiB : 256*MiB;
+        U64 chunk = (std::min)(step, cap-held);
+        reason = guard(state, chunk + margin, growthCeilingPct);
+        while (!reason.empty() && chunk > 64*MiB) {
+            chunk = (std::min)(64*MiB, cap-held);
+            reason = guard(state, chunk + margin, growthCeilingPct);
+        }
+        if (!reason.empty()) { stop = reason + ";" + budgetDetails(state, chunk + margin, growthCeilingPct); break; }
+        try { filler.push_back(std::make_unique<ProbeBuffer>(chunk, ctx)); }
+        catch (const std::exception& e) { stop = std::string("allocation_failed;") + e.what(); break; }
+        held += chunk;
+        const auto after = systemMemory();
+        reason = guard(after, 0, growthCeilingPct);
+        if (!reason.empty()) { stop = reason + ";" + budgetDetails(after, 0, growthCeilingPct); break; }
+        const auto now = log.row("pagefile_growth_pressure", held, 0);
+        if (externalGrowth(previous, now)) { stop = "external_gpu_accounting_jump"; break; }
+        previous = now;
+    }
+    log.row(grown ? "pagefile_growth_finished" : "pagefile_growth_stopped", held, 0, "", -1, -1, stop);
+    filler.clear();
+    log.row("pagefile_growth_released", 0, 0, "", -1, -1,
+        budgetDetails(systemMemory(), 0, 85));
+    return grown;
+}
+
 struct MeasurementSegments { Segments before, after; };
 MeasurementSegments measure(Recorder& log, const char* phase, U64 pressure, ProbeBuffer& b, ProbeBuffer& scratch,
              unsigned pct, int metric) {
@@ -577,7 +730,7 @@ MeasurementSegments measure(Recorder& log, const char* phase, U64 pressure, Prob
 }
 }
 
-int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, std::uint32_t pct, bool direct, bool directTma, bool growPagefile) {
+int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressureMiB, std::uint32_t pct, bool direct, bool directTma, bool growPagefile) {
     // Hard caps: no default pressure; explicit user cap, small chunks and no policy escalation.
     if (bufferMiB < 64 || bufferMiB > 1024 || pressureMiB > 65536 || pct < 60 || pct > 85 ||
         gSettings.averageLoopCount < 1 || gSettings.averageLoopCount > 10 ||
@@ -597,8 +750,12 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
         std::cerr << "UMA requires a single CUDA device without encrypted bounce buffers.\n";
         return 1;
     }
-    if (std::ifstream(csvPath).good()) {
-        std::cerr << "Refusing to overwrite existing CSV: " << csvPath << '\n';
+    std::string csvPath;
+    try { csvPath = chooseCsvPath(requestedCsvPath); }
+    catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+    std::cerr << "UMA CSV: " << csvPath << "\nPaging CSV: " << csvPath << ".paging.csv\n";
+    if (pathOccupied(csvPath) || pathOccupied(csvPath + ".paging.csv")) {
+        std::cerr << "CSV pair appeared after name selection; retry.\n";
         return 1;
     }
     std::ofstream csv(csvPath);
@@ -617,12 +774,42 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
         PagingSampler paging(csvPath + ".paging.csv");
         PrimaryContext primary(dev);
         const U64 size = bufferMiB * MiB;
-        requireBudget(2*size + margin + 4*MiB, pct);
+        requireBudget((growPagefile ? margin : 2*size + margin) + 4*MiB,
+                      growPagefile ? growthCeilingPct : pct);
         // Keep a tiny scratch/context allocation alive so process counters exist before A.
         ProbeBuffer scratch(4*MiB, primary.ctx);
         SegmentCounters counters(dev);
         Recorder log{csv, counters};
         log.attachTelemetry(dev);
+        const auto preflight = systemMemory();
+        const auto startSegments = log.row("preflight", 0, size, "", -1, -1,
+            budgetDetails(preflight, 2*size + margin + 1664*MiB, pct));
+        if (growPagefile) {
+            const U64 warmupReserve = 1664*MiB;
+            const auto total = log.reportedMemoryTotal();
+            const U64 normalCeiling = U64(static_cast<long double>(preflight.limit)*pct/100);
+            const U64 initialCommitBudget = normalCeiling > preflight.commit ? normalCeiling-preflight.commit : 0;
+            const U64 gap = total && startSegments.adapterDedicated && *total > *startSegments.adapterDedicated
+                          ? *total - *startSegments.adapterDedicated : 0;
+            // NVML gap is a heuristic, not a guaranteed spillover boundary.
+            // If the ordinary budget already covers the explicitly requested
+            // pressure or estimated gap, avoid an unnecessary growth cycle.
+            const U64 target = total && startSegments.adapterDedicated
+                             ? (std::min)(gap + 2*size, pressureMiB*MiB)
+                             : pressureMiB*MiB;
+            const U64 required = target + warmupReserve + 2*size + margin;
+            if (initialCommitBudget < required ||
+                !guard(preflight, warmupReserve + 2*size + margin, pct).empty()) {
+                std::cerr << "UMA v2.4.2: independent pagefile growth before warm-up.\n";
+                if (!growCommitCapacity(log, primary.ctx, pressureMiB*MiB)) {
+                    log.row("spillover_not_observed", 0, 0, "", -1, -1, "pagefile_growth_unconfirmed");
+                    return 2;
+                }
+                requireBudget(warmupReserve + 2*size + margin, pct);
+            } else {
+                log.row("pagefile_growth_skipped", 0, 0, "", -1, -1, "ordinary_commit_budget_sufficient_estimate");
+            }
+        }
         if (direct) {
             std::cerr << "UMA v2 direct allocation comparison (no pressure).\n";
             int canMap = 0, canRegister = 0, major = 0;
@@ -680,7 +867,7 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
             return 0;
         }
         // Warm all device operations before any placement snapshot.
-        std::cerr << "UMA v2.4.1 GPU-exclusive spillover experiment.\n";
+        std::cerr << "UMA v2.4.2 GPU-exclusive spillover experiment.\n";
         int major = 0;
         checkCuda(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "COMPUTE_CAPABILITY_MAJOR");
         if (major < 9) throw std::runtime_error("Spillover TMA requires compute capability >= 9");
@@ -713,7 +900,7 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
         auto snapshot = anchor;
         const auto initial = systemMemory();
         const U64 measurementReserve = 2*size + margin;
-        const unsigned pressurePct = growPagefile ? growthCeilingPct : pct;
+        const unsigned pressurePct = pct;
         const U64 ceiling = U64(static_cast<long double>(initial.limit) * pressurePct / 100);
         auto subtract = [](U64 x, U64 y) -> U64 { return x > y ? x-y : 0; };
         const U64 commitBudget = subtract(
@@ -740,70 +927,13 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
         }
         log.row("pressure_plan", 0, size, "", -1, -1, plan.str());
         std::string stop = "requested_cap";
-        U64 seenLimit = initial.limit;
-        int growthWaits = 0;
-        bool growthTimedOut = false;
-        auto checkGrowth = [&]() -> bool {
-            if (!growPagefile) return true;
-            auto state = systemMemory();
-            requireBudget(0, pressurePct);
-            if (state.limit > seenLimit) {
-                log.row("commit_limit_growth_observed", held, 0, "", -1, -1,
-                    "old_limit_mib=" + std::to_string(seenLimit/MiB) +
-                    ";new_limit_mib=" + std::to_string(state.limit/MiB));
-                seenLimit = state.limit;
-            }
-            if (!atLeastCommitBps(state.commit, state.limit, growthTargetBps)) return true;
-            if (growthWaits >= maxGrowthWaits) {
-                stop = "pagefile_growth_wait_cap";
-                return false;
-            }
-            ++growthWaits;
-            const auto oldLimit = state.limit;
-            log.row("pagefile_growth_wait", held, 0, "", -1, -1,
-                    "waiting_for_windows;target_bps=" + std::to_string(growthTargetBps) +
-                    ";attempt=" + std::to_string(growthWaits));
-            const auto deadline = std::chrono::steady_clock::now() +
-                                  std::chrono::seconds(growthWaitSeconds);
-            while (std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::seconds(1));
-                state = systemMemory();
-                requireBudget(0, pressurePct);
-                if (state.limit > oldLimit) {
-                    log.row("commit_limit_growth_observed", held, 0, "", -1, -1,
-                        "old_limit_mib=" + std::to_string(oldLimit/MiB) +
-                        ";new_limit_mib=" + std::to_string(state.limit/MiB));
-                    seenLimit = state.limit;
-                    if (!atLeastCommitBps(state.commit, state.limit, growthResumeBps)) return true;
-                    stop = "pagefile_growth_insufficient";
-                    return false;
-                }
-                if (!atLeastCommitBps(state.commit, state.limit, growthResumeBps)) {
-                    log.row("pagefile_growth_resume_pressure", held, 0, "", -1, -1,
-                        "commit_below_resume_threshold;attempt=" + std::to_string(growthWaits));
-                    // Count this wait against the same bounded attempt budget.
-                    if (growthWaits >= maxGrowthWaits) {
-                        stop = "pagefile_growth_wait_cap";
-                        return false;
-                    }
-                    return true;
-                }
-                log.row("pagefile_growth_poll", held, 0);
-            }
-            stop = "pagefile_growth_timeout";
-            return false;
-        };
         while (held < requested) {
-            if (!checkGrowth()) { growthTimedOut = true; break; }
             U64 step = 256*MiB;
             if (reportedTotal && snapshot.adapterDedicated) {
                 const U64 gap = subtract(*reportedTotal, *snapshot.adapterDedicated);
                 step = gap > 8*GiB ? GiB : gap > 2*GiB ? 256*MiB : 64*MiB;
             }
             const auto memory = systemMemory();
-            if (growPagefile && memory.limit &&
-                static_cast<long double>(memory.commit) * 100 >= static_cast<long double>(memory.limit) * 88)
-                step = (std::min)(step, 64*MiB);
             U64 chunk = (std::min)(step, requested-held);
             // Re-evaluate immediately before every chunk. Never bypass the
             // existing reserves or ceiling; reduce the step near a guard.
@@ -812,7 +942,7 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
                 chunk = (std::min)(chunk > 256*MiB ? 256*MiB : 64*MiB, requested-held);
                 reason = guard(memory, chunk + measurementReserve, pressurePct);
             }
-            if (!reason.empty()) { stop = reason; break; }
+            if (!reason.empty()) { stop = reason + ";" + budgetDetails(memory, chunk + measurementReserve, pressurePct); break; }
             try { filler.push_back(std::make_unique<ProbeBuffer>(chunk, primary.ctx)); }
             catch (const std::exception& e) {
                 std::cerr << "Pressure allocation stopped: " << e.what() << '\n';
@@ -821,27 +951,26 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
             held += chunk;
             requireBudget(0, pressurePct);
             auto now = log.row("pressure", held, 0);
-            snapshot = now;
             requireBudget(0, pressurePct);
-            if (!checkGrowth()) { growthTimedOut = true; break; }
+            if (externalGrowth(snapshot, now)) {
+                log.row("external_gpu_accounting_jump", held, 0);
+                filler.clear();
+                a.reset();
+                log.row("spillover_not_observed", 0, 0, "", -1, -1, "external_gpu_accounting_jump");
+                return 2;
+            }
+            snapshot = now;
             if (now.shared > anchor.shared && now.shared-anchor.shared >= 128*MiB) {
                 stop = "shared_growth_observed"; break;
             }
         }
-        if (growthTimedOut) {
-            log.row("pagefile_growth_stopped", held, 0, "", -1, -1, stop);
-            filler.clear();
-            a.reset();
-            log.row("spillover_not_observed", 0, 0, "", -1, -1, stop);
-            return 2;
-        }
-        // The temporary growth ceiling never applies to B or timed operations.
+        // Stage 2, including pressure, retains the ordinary ceiling.
         auto beforeB = log.row("before_b", held, size, "", -1, -1, stop);
         auto reason = guard(systemMemory(), 2*size + margin, pct);
         if (!reason.empty()) {
             filler.clear();
             a.reset();
-            log.row("spillover_not_observed", 0, 0, "", -1, -1, "b_budget_" + reason);
+            log.row("spillover_not_observed", 0, 0, "", -1, -1, "b_budget_" + reason + ";" + stop);
             return 2;
         }
         auto b = std::make_unique<ProbeBuffer>(size, primary.ctx);

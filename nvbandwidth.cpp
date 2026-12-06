@@ -923,7 +923,7 @@ int main(int argc, char **argv) {
         .help("Include TMA read in direct mode; requires --uma-direct")
         .flag().store_into(umaDirectTma);
     program.add_argument("--uma-grow-pagefile")
-        .help("Opt-in bounded commit pressure to let Windows grow its system-managed pagefile; requires nonzero UMA pressure")
+        .help("Opt-in independent bounded pagefile growth before warm-up if needed; requires nonzero UMA pressure")
         .flag().store_into(umaGrowPagefile);
     program.add_argument("--uma-compare")
         .help("Experimental RTX Spark allocation-order comparison; write CSV to PATH (opt-in)")

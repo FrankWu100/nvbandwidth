@@ -263,3 +263,43 @@ of v2.4.1 are pending.
 ```bat
 build-arm64-uma\nvbandwidth.exe --uma-compare uma-spillover-v241-grow.csv -b 128 -i 5 --uma-pressure-mib 65536 --uma-commit-limit 85 --uma-grow-pagefile
 ```
+
+
+## v2.4.2: independent growth stage and preflight diagnostics
+
+The previous experiment saw an external adapter-accounting jump of about 14.4
+GiB beyond its own 1 GiB allocation; the commit guard stopped the run. A later
+snapshot returned to 61.24% commit, with 163.72 GiB limit and the same 102186 MiB
+pagefile. No automatic growth has yet been established.
+
+With --uma-grow-pagefile, collect a preflight snapshot before timed warm-up.
+If the ordinary commit budget does not cover estimated need (including warm-up
+and staging), independently attempt bounded pagefile growth using CUDA device
+allocations. No benchmark kernels except allocation touch; no CPU memory filler.
+Keep the same 91% target, 90.5% resume threshold, 92% projected ceiling,
+absolute 8 GiB commit/physical and 2 GiB CUDA reserves, 64 GiB explicit cap,
+30-second wait and two-attempt cap. Use at most 256 MiB allocation increments
+in growth stage, 64 MiB from 88% commit onward. Actual pagefile size AND commit
+limit must increase relative to the initial snapshot. Release the temporary
+allocations before warm-up; if growth is unconfirmed, return 2 without another
+pressure cycle. If the ordinary budget is initially sufficient, skip growth.
+All stage-2 pressure and bandwidth operations stay at the normal ceiling.
+This is a heuristic preflight, not a guarantee that spillover will be observed.
+
+Guards now include observed commit, limit, available RAM, CUDA free, requested
+bytes and signed commit-ceiling margin. Adapter-wide minus process accounting
+jumps of at least 2 GiB between observed snapshots stop pressure as interference;
+this is not per-process attribution and can miss smaller or between-sample
+changes. Other processes can still cross a guard asynchronously. No OS settings
+or unrelated processes are modified. No further ceiling escalation if Windows
+does not grow the file. Save important work before starting a pressure run.
+
+If either requested CSV or its paging companion exists, select a new pair with
+Unix-millisecond timestamp and PID suffix; print both output paths. This is a
+best-effort collision check, not a multiprocess exclusive file reservation.
+The existing filenames are retained. V2.4.2 is pending Windows ARM64 build
+and physical-device validation.
+
+```bat
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-spillover-v242-grow.csv -b 128 -i 5 --uma-pressure-mib 65536 --uma-commit-limit 85 --uma-grow-pagefile
+```
