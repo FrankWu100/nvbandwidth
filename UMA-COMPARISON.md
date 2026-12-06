@@ -491,3 +491,30 @@ effects. Use 128/256 MiB if sufficient headroom. Background GPU utilization
 and paging remain recorded. No TMA, CPU copy, or controlled paging in this
 mode. No automatic retries or stress allocations. Existing modes unchanged.
 Windows ARM64 build and actual performance validation are pending.
+
+
+## v2.9: collect all paired metrics despite aggregate segment drift
+
+The 256 MiB v2.8 paired run reached shared-dominant B at 56960 MiB filler,
+then measured A SM read 269.887 and B SM read 268.940 GB/s. Before the
+second B measurement, dedicated rose about 64 MiB and shared fell 64 MiB.
+The original 10% segment stability tolerance rejected this drift and stopped
+the entire ABBA loop, so TMA read and SM write were not measured under pressure.
+B release still showed shared-dominant and A release dedicated-dominant;
+the moving allocation cannot be identified from these aggregate counters.
+
+The new order is SM read A/B, TMA read A/B, SM write A/B, then SM write B/A,
+TMA read B/A, SM read B/A. Each metric still has ABBA order, with other
+metrics interleaved between the two pairs. The original anchor and 10%
+tolerance remain unchanged. Segment-accounting drift alone no longer stops
+collection; affected and subsequent samples are explicitly provisional,
+even if counters later return to the old anchor. pair_sample_status and
+pair_metric_status distinguish diagnostic data from anchor-consistent data.
+Even anchor-consistent samples require final allocation/release validation;
+any drift leaves final status spillover_inconclusive, exit 2. A large
+external GPU accounting jump, capacity guard, verification or CUDA error
+still aborts. No pointer residency proof or relaxation of memory guards.
+
+Run the same command as v2.8 paired mode. All three metrics should be
+collected if actual safety and operation checks pass. Windows ARM64 build
+and hardware verification remain pending.

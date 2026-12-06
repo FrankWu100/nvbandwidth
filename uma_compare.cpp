@@ -1329,7 +1329,7 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             return 0;
         }
         // Warm all device operations before any placement snapshot.
-        std::cerr << "UMA v2.7 GPU-exclusive spillover experiment.\n";
+        std::cerr << "UMA v2.9 GPU-exclusive spillover experiment.\n";
         int major = 0;
         checkCuda(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "COMPUTE_CAPABILITY_MAJOR");
         if (major < 9) throw std::runtime_error("Spillover TMA requires compute capability >= 9");
@@ -1474,32 +1474,59 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             return 2;
         }
 
-        // ABBA per metric; same GPU kernels, context and pressure.
-        // Aggregate counter stability is necessary, not sufficient for residency.
+        // First collect one A/B pair for EVERY metric, then B/A for
+        // every metric in reverse order. Within each metric the sequence is
+        // still ABBA, but a late drift cannot erase the other measurements.
+        // Aggregate segment drift makes attribution provisional, not unsafe
+        // by itself. Keep collecting diagnostics while guards pass.
+        const char* metricNames[] = {"sm_read", "tma_read", "sm_write"};
         bool consistent = stablePair(afterB, pairedAnchor, size) &&
                           !externalGrowth(beforeB, pairedAnchor);
-        for (int m = 0; m < 3 && consistent; ++m) {
-            for (int k = 0; k < 4; ++k) {
-                bool isA = k == 0 || k == 3;
-                const char* phase = isA ? (k == 0 ? "a_paired_round_1" : "a_paired_round_2")
-                                        : (k == 1 ? "b_paired_round_1" : "b_paired_round_2");
-                auto current = log.row("pair_preflight", held, size, "", -1, -1, phase);
-                if (!stablePair(pairedAnchor, current, size) || externalGrowth(pairedAnchor, current)) {
-                    consistent = false;
-                    log.row("pair_accounting_changed", held, size, "", -1, -1,
-                            "premeasurement_accounting_drift");
-                    break;
-                }
-                auto observed = measure(log, phase, held, isA ? *a : *b, scratch, pct, m);
-                if (!stablePair(pairedAnchor, observed.before, size) ||
-                    !stablePair(pairedAnchor, observed.after, size) ||
-                    externalGrowth(pairedAnchor, observed.before) ||
-                    externalGrowth(pairedAnchor, observed.after)) {
-                    consistent = false;
-                    log.row("pair_accounting_changed", held, size, "", -1, -1, "aggregate_counter_drift");
-                    break;
+        bool metricConsistent[] = {true, true, true};
+        unsigned measured[] = {0, 0, 0};
+        // The original allocation anchor remains authoritative throughout.
+        // Do not silently re-anchor after migration and certify later samples.
+        auto checkPair = [&](const Segments& state, int m, const char* phase) {
+            if (externalGrowth(pairedAnchor, state))
+                throw std::runtime_error("External GPU accounting jump during paired measurement");
+            if (!stablePair(pairedAnchor, state, size)) {
+                consistent = false;
+                metricConsistent[m] = false;
+                log.row("pair_accounting_changed", held, size, metricNames[m], -1, -1,
+                        std::string("aggregate_counter_drift;phase=") + phase +
+                        ";remaining_measurements_are_diagnostic");
+            }
+        };
+        if (!consistent)
+            for (auto& valid : metricConsistent) valid = false;
+        for (int round = 0; round < 2; ++round) {
+            for (int j = 0; j < 3; ++j) {
+                const int m = round == 0 ? j : 2-j;
+                for (int k = 0; k < 2; ++k) {
+                    const bool isA = round == 0 ? k == 0 : k == 1;
+                    const char* phase = isA ?
+                        (round == 0 ? "a_paired_round_1" : "a_paired_round_2") :
+                        (round == 0 ? "b_paired_round_1" : "b_paired_round_2");
+                    const auto current = log.row("pair_preflight", held, size, metricNames[m], -1, -1, phase);
+                    checkPair(current, m, phase);
+                    // Once drift has occurred, later measurements remain
+                    // provisional even if counters return to the old anchor.
+                    if (!consistent) metricConsistent[m] = false;
+                    const auto observed = measure(log, phase, held, isA ? *a : *b, scratch, pct, m);
+                    ++measured[m];
+                    checkPair(observed.before, m, phase);
+                    checkPair(observed.after, m, phase);
+                    log.row("pair_sample_status", held, size, metricNames[m], -1, -1,
+                            std::string("phase=") + phase +
+                            (metricConsistent[m] ? ";anchor_consistent" : ";provisional_accounting_drift"));
                 }
             }
+        }
+        for (int m = 0; m < 3; ++m) {
+            log.row("pair_metric_status", held, size, metricNames[m], -1, -1,
+                    std::string("samples=") + std::to_string(measured[m]) +
+                    (metricConsistent[m] && measured[m] == 4 ?
+                     ";anchor_consistent_pending_release" : ";provisional_accounting_drift"));
         }
         auto beforeReleaseB = log.row("before_b_release", held, size);
         consistent = consistent && stablePair(pairedAnchor, beforeReleaseB, size) &&
