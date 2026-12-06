@@ -741,7 +741,7 @@ constexpr U64 liveCommitReserve = 512*MiB;
 constexpr U64 livePhysicalReserve = GiB;
 constexpr U64 liveCudaReserve = 256*MiB;
 constexpr U64 liveInitAllowance = 256*MiB;
-constexpr U64 liveScratch = MiB;
+constexpr U64 liveScratch = 2*MiB;
 std::string liveGuard(const SystemMemory& s, U64 next, bool cudaKnown) {
     if (!s.limit || s.commit > s.limit) return "invalid_commit";
     if (s.limit-s.commit < liveCommitReserve || next > s.limit-s.commit-liveCommitReserve)
@@ -766,6 +766,13 @@ int runLiveProbe(std::ofstream& csv, CUdevice dev, U64 size,
     PrimaryContext primary(dev);
     liveCheck(size+liveScratch+liveInitAllowance,true);
     ProbeBuffer scratch(liveScratch,primary.ctx);
+    liveCheck(size+liveInitAllowance,true);
+    // Warm the two small kernels without allocating another test buffer.
+    umaLiveBandwidth(reinterpret_cast<void*>(scratch.getBuffer()+MiB),
+                     reinterpret_cast<void*>(scratch.getBuffer()),MiB,false,1);
+    umaLiveBandwidth(reinterpret_cast<void*>(scratch.getBuffer()+MiB),
+                     reinterpret_cast<void*>(scratch.getBuffer()),MiB,true,1);
+    liveCheck(size,true);
     SegmentCounters counters(dev);
     Recorder log{csv,counters};
     log.start=start;
@@ -788,7 +795,8 @@ int runLiveProbe(std::ofstream& csv, CUdevice dev, U64 size,
             const auto pre=log.row("live_measure_before",0,size,metric,-1,-1,label);
             if (!stablePair(after,pre,size)) stable=false;
             liveCheck(liveInitAllowance,true);
-            const double bw=umaLiveBandwidth(buffer->getBuffer(),scratch.getBuffer(),
+            const double bw=umaLiveBandwidth(reinterpret_cast<void*>(buffer->getBuffer()),
+                                            reinterpret_cast<void*>(scratch.getBuffer()),
                                             static_cast<size_t>(size),write,gSettings.averageLoopCount);
             liveCheck(0,true);
             const auto post=log.row("live_measure_after",0,size,metric,bw,-1,

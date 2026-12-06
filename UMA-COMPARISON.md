@@ -471,7 +471,7 @@ usage, a second model with 38.75 GiB shared and 0.45 GiB dedicated, and
 build-arm64-uma\nvbandwidth.exe --uma-compare uma-live-64.csv -b 64 -i 5 --uma-live-probe
 ````
 
-The live probe uses one 64..256 MiB device allocation and a 1 MiB scratch,
+The live probe uses one 64..256 MiB device allocation and a 2 MiB scratch (including first-use kernel warm-up),
 plus CUDA context/kernel overhead. It skips full upstream kernel preload
 and full-size pinned verification staging. Its independent absolute guards
 require projected 512 MiB free commit, 1 GiB available physical RAM and
