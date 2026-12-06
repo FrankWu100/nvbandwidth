@@ -42,9 +42,21 @@ constexpr U64 cudaReserve = 2 * GiB;
 // Space for verification scratch, driver overhead and the next measurement.
 constexpr U64 margin = 256 * MiB;
 constexpr unsigned growthCeilingPct = 92;
-constexpr unsigned growthTriggerPct = 90;
-constexpr int growthWaitSeconds = 20;
+// Use hysteresis: a transient crossing of 90% was not enough in v2.4.
+// 91% target, 90.5% resume threshold, existing 92% hard ceiling.
+constexpr unsigned growthTargetBps = 9100;
+constexpr unsigned growthResumeBps = 9050;
+constexpr int growthWaitSeconds = 30;
 constexpr int maxGrowthWaits = 2;
+constexpr bool atLeastCommitBps(U64 commit, U64 limit, unsigned bps) {
+    return limit != 0 && static_cast<long double>(commit) * 10000 >=
+        static_cast<long double>(limit) * bps;
+}
+static_assert(!atLeastCommitBps(9001, 10000, growthTargetBps));
+static_assert(atLeastCommitBps(9100, 10000, growthTargetBps));
+static_assert(!atLeastCommitBps(9049, 10000, growthResumeBps));
+static_assert(atLeastCommitBps(9050, 10000, growthResumeBps));
+static_assert(!atLeastCommitBps(9100, 0, growthTargetBps));
 
 void checkCuda(CUresult code, const char* where) {
     if (code == CUDA_SUCCESS) return;
@@ -668,7 +680,7 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
             return 0;
         }
         // Warm all device operations before any placement snapshot.
-        std::cerr << "UMA v2.4 GPU-exclusive spillover experiment.\n";
+        std::cerr << "UMA v2.4.1 GPU-exclusive spillover experiment.\n";
         int major = 0;
         checkCuda(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "COMPUTE_CAPABILITY_MAJOR");
         if (major < 9) throw std::runtime_error("Spillover TMA requires compute capability >= 9");
@@ -714,6 +726,8 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
         plan << "cap_mib=" << requested/MiB
              << ";normal_commit_pct=" << pct << ";pressure_commit_pct=" << pressurePct
              << ";pagefile_growth_opt_in=" << (growPagefile ? 1 : 0)
+             << ";growth_target_bps=" << growthTargetBps
+             << ";growth_resume_bps=" << growthResumeBps
              << ";commit_budget_mib=" << commitBudget/MiB
              << ";physical_snapshot_budget_mib=" << physicalBudget/MiB
              << ";cuda_budget_mib=" << cudaBudget/MiB;
@@ -739,8 +753,7 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
                     ";new_limit_mib=" + std::to_string(state.limit/MiB));
                 seenLimit = state.limit;
             }
-            if (static_cast<long double>(state.commit) * 100 <=
-                static_cast<long double>(state.limit) * growthTriggerPct) return true;
+            if (!atLeastCommitBps(state.commit, state.limit, growthTargetBps)) return true;
             if (growthWaits >= maxGrowthWaits) {
                 stop = "pagefile_growth_wait_cap";
                 return false;
@@ -748,7 +761,8 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
             ++growthWaits;
             const auto oldLimit = state.limit;
             log.row("pagefile_growth_wait", held, 0, "", -1, -1,
-                    "waiting_for_windows;attempt=" + std::to_string(growthWaits));
+                    "waiting_for_windows;target_bps=" + std::to_string(growthTargetBps) +
+                    ";attempt=" + std::to_string(growthWaits));
             const auto deadline = std::chrono::steady_clock::now() +
                                   std::chrono::seconds(growthWaitSeconds);
             while (std::chrono::steady_clock::now() < deadline) {
@@ -760,10 +774,19 @@ int runUmaCompare(const std::string& csvPath, U64 bufferMiB, U64 pressureMiB, st
                         "old_limit_mib=" + std::to_string(oldLimit/MiB) +
                         ";new_limit_mib=" + std::to_string(state.limit/MiB));
                     seenLimit = state.limit;
-                    if (static_cast<long double>(state.commit) * 100 <=
-                        static_cast<long double>(state.limit) * growthTriggerPct) return true;
+                    if (!atLeastCommitBps(state.commit, state.limit, growthResumeBps)) return true;
                     stop = "pagefile_growth_insufficient";
                     return false;
+                }
+                if (!atLeastCommitBps(state.commit, state.limit, growthResumeBps)) {
+                    log.row("pagefile_growth_resume_pressure", held, 0, "", -1, -1,
+                        "commit_below_resume_threshold;attempt=" + std::to_string(growthWaits));
+                    // Count this wait against the same bounded attempt budget.
+                    if (growthWaits >= maxGrowthWaits) {
+                        stop = "pagefile_growth_wait_cap";
+                        return false;
+                    }
+                    return true;
                 }
                 log.row("pagefile_growth_poll", held, 0);
             }

@@ -236,3 +236,30 @@ they cannot identify pagefile.sys-specific I/O or attribute GPU bandwidth change
 without further controlled tests. CPU DRAM load and deliberately forced paging
 are separate future experiments. Windows ARM64 compilation and hardware testing
 remain pending.
+
+
+## v2.4.1: hysteresis after a transient 90% crossing
+
+In the initial v2.4 physical-device run, CUDA pressure reached 47936 MiB,
+commit briefly reached 90.0129%, then fell below 90% during the wait.
+Commit Limit and pagefile size/usage remained unchanged; page-output and
+page-write rates were zero throughout the available sampled intervals.
+There was no GPU-exclusive shared allocation in that run. This does not
+prove the OS would never expand the file, or establish paging-related GPU
+performance loss.
+
+The explicitly opted-in growth mode now aims for 91% before waiting, with
+90.5% as the resume threshold. A drop below 90.5% without limit growth
+resumes bounded allocation if another wait attempt remains. Wait at most
+30 seconds per attempt, at most two attempts total. The existing projected
+92% ceiling, 8 GiB commit/physical reserves, 2 GiB CUDA reserve, 64 GiB
+pressure cap, and 85% ceiling for actual bandwidth measurements are retained.
+No pagefile settings or CPU memory filler are used. If growth is insufficient,
+the guards reject allocation, or the attempt budget is exhausted, stop.
+Growth is not guaranteed, and the operator should save important work before
+this high-pressure experiment. Windows ARM64 build and runtime validation
+of v2.4.1 are pending.
+
+```bat
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-spillover-v241-grow.csv -b 128 -i 5 --uma-pressure-mib 65536 --uma-commit-limit 85 --uma-grow-pagefile
+```
