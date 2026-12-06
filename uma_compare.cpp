@@ -30,6 +30,7 @@
 #include "common.h"
 #include "memcpy.h"
 #include "uma_compare.h"
+#include "uma_live.h"
 #include "uma_evidence.h"
 #include <optional>
 
@@ -733,6 +734,79 @@ struct Recorder {
 };
 
 
+
+// Live probe uses a separate absolute-budget policy. No allocation pressure
+// or percentage ceiling. Reserves are intentionally smaller than stress mode.
+constexpr U64 liveCommitReserve = 512*MiB;
+constexpr U64 livePhysicalReserve = GiB;
+constexpr U64 liveCudaReserve = 256*MiB;
+constexpr U64 liveInitAllowance = 256*MiB;
+constexpr U64 liveScratch = MiB;
+std::string liveGuard(const SystemMemory& s, U64 next, bool cudaKnown) {
+    if (!s.limit || s.commit > s.limit) return "invalid_commit";
+    if (s.limit-s.commit < liveCommitReserve || next > s.limit-s.commit-liveCommitReserve)
+        return "live_commit_reserve";
+    if (s.available < livePhysicalReserve || next > s.available-livePhysicalReserve)
+        return "live_physical_reserve";
+    if (cudaKnown && (s.cudaFree < liveCudaReserve || next > s.cudaFree-liveCudaReserve))
+        return "live_cuda_reserve";
+    return {};
+}
+void liveCheck(U64 next, bool cudaKnown) {
+    const auto s = cudaKnown ? systemMemory() : hostMemory();
+    auto reason = liveGuard(s,next,cudaKnown);
+    if (!reason.empty()) throw std::runtime_error(reason+";"+budgetDetails(s,next,100,cudaKnown)+
+        ";live_commit_reserve_mib=512;live_physical_reserve_mib=1024;live_cuda_reserve_mib=256");
+}
+int runLiveProbe(std::ofstream& csv, CUdevice dev, U64 size,
+                 std::chrono::steady_clock::time_point start) {
+    std::cerr << "UMA v2.8 live probe: high-pressure diagnostic; no filler, no full kernel preload, "
+                 "no percentage ceiling. Other applications may stall. Results include background load.\n";
+    liveCheck(size+liveScratch+liveInitAllowance,false);
+    PrimaryContext primary(dev);
+    liveCheck(size+liveScratch+liveInitAllowance,true);
+    ProbeBuffer scratch(liveScratch,primary.ctx);
+    SegmentCounters counters(dev);
+    Recorder log{csv,counters};
+    log.start=start;
+    log.attachTelemetry(dev);
+    const auto before=log.row("live_before_alloc",0,size);
+    liveCheck(size+liveInitAllowance,true);
+    auto buffer=std::make_unique<ProbeBuffer>(size,primary.ctx);
+    liveCheck(liveInitAllowance,true);
+    const auto after=log.row("live_after_alloc",0,size);
+    const auto placement=evidence(before,after,size);
+    const std::string label=uma::name(placement);
+    log.row("live_allocation_evidence",0,size,"",-1,-1,label);
+    // Mixed/unclassified placement is still useful as a live diagnostic;
+    // never label it a dedicated/shared comparison.
+    bool stable=true;
+    for(int round=0;round<2;++round) {
+        for(int k=0;k<2;++k) {
+            const bool write=(round==0?k==1:k==0);
+            const char* metric=write?"live_sm_write":"live_sm_read";
+            const auto pre=log.row("live_measure_before",0,size,metric,-1,-1,label);
+            if (!stablePair(after,pre,size)) stable=false;
+            liveCheck(liveInitAllowance,true);
+            const double bw=umaLiveBandwidth(buffer->getBuffer(),scratch.getBuffer(),
+                                            static_cast<size_t>(size),write,gSettings.averageLoopCount);
+            liveCheck(0,true);
+            const auto post=log.row("live_measure_after",0,size,metric,bw,-1,
+                  label+";round="+std::to_string(round+1)+";separate_live_kernel;gpu_event_median");
+            if (!stablePair(after,post,size)) stable=false;
+        }
+    }
+    const auto beforeRelease=log.row("live_before_release",0,size);
+    buffer.reset();
+    const auto afterRelease=log.row("live_after_release",0,size);
+    const auto released=evidence(afterRelease,beforeRelease,size);
+    const bool classified=placement==uma::Evidence::DedicatedDominant || placement==uma::Evidence::SharedDominant;
+    const bool verified=classified && stable && released==placement;
+    log.row(verified?"live_complete":"live_unclassified_or_drift",0,size,"",-1,-1,
+        label+";release="+uma::name(released)+";aggregate_evidence_not_pointer_residency");
+    return verified?0:2;
+}
+
 // Aggregate adapter minus current-process change, not per-PID attribution.
 // Treat sudden large growth as interference; do not chase a moving target.
 bool externalGrowth(const Segments& previous, const Segments& now) {
@@ -1018,7 +1092,7 @@ MeasurementSegments measure(Recorder& log, const char* phase, U64 pressure, Prob
 }
 }
 
-int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressureMiB, std::uint32_t pct, bool direct, bool directTma, bool growPagefile, std::uint32_t cpuThreads, void (*prepareKernels)()) {
+int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressureMiB, std::uint32_t pct, bool direct, bool directTma, bool growPagefile, std::uint32_t cpuThreads, bool liveProbe, void (*prepareKernels)()) {
     // Hard caps: no default pressure; explicit user cap, small chunks and no policy escalation.
     if (bufferMiB < 64 || bufferMiB > 1024 || pressureMiB > 65536 || !validCommitCeiling(pct, pressureMiB, direct, growPagefile) ||
         gSettings.averageLoopCount < 1 || gSettings.averageLoopCount > 10 ||
@@ -1037,6 +1111,10 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
     if (cpuThreads > maxCpuCopyThreads ||
         (cpuThreads && (pressureMiB || direct || directTma || growPagefile || pct > normalCeilingPct))) {
         std::cerr << "CPU contention requires 1..8 workers, no pressure/direct/growth and commit <=85.\n";
+        return 1;
+    }
+    if (liveProbe && (bufferMiB > 256 || pressureMiB || cpuThreads || direct || directTma || growPagefile)) {
+        std::cerr << "Live probe requires 64..256 MiB and no other UMA modes or filler.\n";
         return 1;
     }
     if (deviceCount != 1 || gSettings.bounceBufferConfComputeEnabled) {
@@ -1067,6 +1145,7 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
         const auto runStart = std::chrono::steady_clock::now();
         PagingSampler paging(csvPath + ".paging.csv");
         const U64 size = bufferMiB * MiB;
+        if (liveProbe) return runLiveProbe(csv,dev,size,runStart);
         const unsigned startupPct = growPagefile ? growthCeilingPct : pct;
         const bool allowWait = growPagefile || pct > normalCeilingPct;
         // Reserve the known warm-up/staging costs before the runtime loads

@@ -457,3 +457,37 @@ build-arm64-uma\nvbandwidth.exe --uma-compare uma-cpu-copy-8.csv -b 256 -i 5 --u
 Windows ARM64 compile and hardware measurements remain pending. At the
 v2.6 observed 98–99% system commit, the test must refuse to allocate;
 this mode does not bypass the guard or solve that system condition.
+
+
+## v2.8: small live SM bandwidth probe
+
+When two real models already occupy the dedicated and shared segments,
+use an explicit small probe instead of allocating filler or waiting for
+85/92% system commit. The user's live screenshot showed ~104.4 GiB GPU
+usage, a second model with 38.75 GiB shared and 0.45 GiB dedicated, and
+~177/178 GB commit. Do not infer SSD paging from disk activity alone.
+
+```bat
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-live-64.csv -b 64 -i 5 --uma-live-probe
+````
+
+The live probe uses one 64..256 MiB device allocation and a 1 MiB scratch,
+plus CUDA context/kernel overhead. It skips full upstream kernel preload
+and full-size pinned verification staging. Its independent absolute guards
+require projected 512 MiB free commit, 1 GiB available physical RAM and
+(after context creation) 256 MiB CUDA free, plus 256 MiB estimated init
+allowance before operations. No percentage threshold or filler. These are
+not guarantees of safe allocation: driver first-use cost and concurrent
+applications can exceed estimates. Save work before using. If the absolute
+guard fails, do not bypass it; no OS setting change or model unloading.
+
+GPU-event medians from separate simple vector SM read/write kernels, with
+small checksum readback, in read/write/write/read order. WDDM before/after
+allocation and release deltas classify placement, aggregate accounting only.
+Mixed or drifting results are retained but not labeled as a validated segment
+comparison. This is not the upstream SM/TMA benchmark or an isolated test;
+compare only identical live-probe size and workload. 64 MiB can include cache
+effects. Use 128/256 MiB if sufficient headroom. Background GPU utilization
+and paging remain recorded. No TMA, CPU copy, or controlled paging in this
+mode. No automatic retries or stress allocations. Existing modes unchanged.
+Windows ARM64 build and actual performance validation are pending.

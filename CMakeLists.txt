@@ -272,7 +272,7 @@ endif()
 
 add_executable(nvbandwidth ${src})
 if(WIN32 AND NOT MULTINODE)
-    target_sources(nvbandwidth PRIVATE uma_compare.cpp)
+    target_sources(nvbandwidth PRIVATE uma_compare.cpp uma_live.cu)
     target_link_libraries(nvbandwidth pdh psapi)
 endif()
 target_include_directories(nvbandwidth PRIVATE
