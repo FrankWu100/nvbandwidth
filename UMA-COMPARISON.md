@@ -518,3 +518,36 @@ still aborts. No pointer residency proof or relaxation of memory guards.
 Run the same command as v2.8 paired mode. All three metrics should be
 collected if actual safety and operation checks pass. Windows ARM64 build
 and hardware verification remain pending.
+
+
+## v2.10: adaptive shared cushion and independent metric retries
+
+The prior run stopped after only 128 MiB of shared filler, then observed a
+64 MiB segment-accounting transfer. Instead aim for 2048 MiB of extra
+process Shared above the pre-filler anchor (B absent), with a 1024 MiB
+low-water mark. Once 128 MiB of spillover is observed, use up to 512 MiB
+chunks, falling back to 256/64 MiB when the projected budget requires it.
+The target is best effort, never a reason to bypass the user pressure cap,
+commit ceiling or 8 GiB commit/physical and 2 GiB CUDA reserves. No manual
+pagefile change. Allocation errors and large external jumps abort.
+
+For SM read, TMA read and SM write independently, allocate B after checking
+cushion, classify its allocation, run ABBA on the same A and B, and classify
+B release. If accounting drifts, retry only that metric with a freshly
+verified B (up to two retries). Refill to target if the cushion falls below
+1 GiB, or add a further 512 MiB target if B allocation/release is not shared.
+Do not allocate extra filler while B is held. All added filler counts toward
+the original total cap. If capacity prevents reaching target, still attempt
+B if its measurement budget passes. Last attempt retains drifted bandwidth
+as provisional; do not average it into accepted attempts. A remains allocated
+across metrics; its final release is still required for overall completion.
+
+CSV: shared_cushion_status, pair_attempt_preflight, pair_attempt_status and
+pair_metric_status identify independent attempts and their validity. Select
+only the accepted attempt per metric (pending final A release), not all rows
+with matching phase names. A final spillover_inconclusive does not erase
+previously collected measurements, but final A validation must be considered.
+Aggregate process counters cannot prove pointer residency, identify migrated
+filler, or exclude all changes between samples. The cushion refers to observed
+aggregate shared growth, not a guarantee of physical resident pages. Windows
+ARM64 build and hardware validation remain pending.

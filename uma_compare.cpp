@@ -1329,7 +1329,7 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             return 0;
         }
         // Warm all device operations before any placement snapshot.
-        std::cerr << "UMA v2.9 GPU-exclusive spillover experiment.\n";
+        std::cerr << "UMA v2.10 GPU-exclusive spillover experiment.\n";
         int major = 0;
         checkCuda(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "COMPUTE_CAPABILITY_MAJOR");
         if (major < 9) throw std::runtime_error("Spillover TMA requires compute capability >= 9");
@@ -1390,151 +1390,174 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
                 plan << ";boundary_may_be_outside_initial_budget";
         }
         log.row("pressure_plan", 0, size, "", -1, -1, plan.str());
-        std::string stop = "requested_cap";
-        while (held < requested) {
-            U64 step = 256*MiB;
-            if (reportedTotal && snapshot.adapterDedicated) {
-                const U64 gap = subtract(*reportedTotal, *snapshot.adapterDedicated);
-                step = gap > 8*GiB ? GiB : gap > 2*GiB ? 256*MiB : 64*MiB;
-            }
-            const auto memory = systemMemory();
-            // Narrow allocation increments near commit pressure, even if
-            // NVML's estimated dedicated boundary is still far away.
-            if (pct > normalCeilingPct) {
-                if (atLeastCommitBps(memory.commit, memory.limit, 8800))
-                    step = (std::min)(step, 64*MiB);
-                else if (atLeastCommitBps(memory.commit, memory.limit, 8000))
-                    step = (std::min)(step, 256*MiB);
-            }
-            U64 chunk = (std::min)(step, requested-held);
-            // Re-evaluate immediately before every chunk. Never bypass the
-            // existing reserves or ceiling; reduce the step near a guard.
-            auto reason = guard(memory, chunk + measurementReserve, pressurePct);
-            while (!reason.empty() && chunk > 64*MiB) {
-                chunk = (std::min)(chunk > 256*MiB ? 256*MiB : 64*MiB, requested-held);
-                reason = guard(memory, chunk + measurementReserve, pressurePct);
-            }
-            if (!reason.empty()) { stop = reason + ";" + budgetDetails(memory, chunk + measurementReserve, pressurePct); break; }
-            // Detect a large external accounting jump before allocating again.
-            const auto beforeChunk = log.row("pressure_before_alloc", held, chunk);
-            if (externalGrowth(snapshot, beforeChunk)) {
-                log.row("external_gpu_accounting_jump", held, 0);
-                filler.clear();
-                a.reset();
-                log.row("spillover_not_observed", 0, 0, "", -1, -1, "external_gpu_accounting_jump_before_alloc");
-                return 2;
-            }
-            const auto freshMemory = systemMemory();
-            reason = guard(freshMemory, chunk + measurementReserve, pressurePct);
-            if (!reason.empty()) { stop = reason + ";" + budgetDetails(freshMemory, chunk + measurementReserve, pressurePct); break; }
-            try { filler.push_back(std::make_unique<ProbeBuffer>(chunk, primary.ctx)); }
-            catch (const std::exception& e) {
-                std::cerr << "Pressure allocation stopped: " << e.what() << '\n';
-                stop = "allocation_failed"; break;
-            }
-            held += chunk;
-            requireBudget(0, pressurePct);
-            auto now = log.row("pressure", held, chunk);
-            requireBudget(0, pressurePct);
-            if (externalGrowth(beforeChunk, now) || externalGrowth(snapshot, now)) {
-                log.row("external_gpu_accounting_jump", held, 0);
-                filler.clear();
-                a.reset();
-                log.row("spillover_not_observed", 0, 0, "", -1, -1, "external_gpu_accounting_jump");
-                return 2;
-            }
-            snapshot = now;
-            if (now.shared > anchor.shared && now.shared-anchor.shared >= 128*MiB) {
-                stop = "shared_growth_observed"; break;
-            }
-        }
-        // Stage 2, including pressure, uses the explicitly selected ceiling.
-        // Growth-mode runs still require 85%; diagnostic-only runs may use 92%.
-        auto beforeB = log.row("before_b", held, size, "", -1, -1, stop);
-        auto reason = guard(systemMemory(), 2*size + margin, pct);
-        if (!reason.empty()) {
-            filler.clear();
-            a.reset();
-            log.row("spillover_not_observed", 0, 0, "", -1, -1, "b_budget_" + reason + ";" + stop);
-            return 2;
-        }
-        auto b = std::make_unique<ProbeBuffer>(size, primary.ctx);
-        requireBudget(0, pct);
-        auto afterB = log.row("after_b", held, size);
-        auto bEvidence = evidence(beforeB, afterB, size);
-        auto pairedAnchor = log.row("b_allocation_evidence", held, size, "", -1, -1, uma::name(bEvidence));
-        if (bEvidence != uma::Evidence::SharedDominant) {
-            b.reset();
-            log.row("after_b_release", held, size);
-            filler.clear();
-            log.row("after_pressure_release", 0, size);
-            a.reset();
-            log.row("spillover_not_observed", 0, 0, "", -1, -1, std::string("b_") + uma::name(bEvidence) + "_" + stop);
-            std::cerr << "No shared-dominant B increment; no Dedicated/Shared bandwidth pair reported.\n";
-            return 2;
-        }
-
-        // First collect one A/B pair for EVERY metric, then B/A for
-        // every metric in reverse order. Within each metric the sequence is
-        // still ABBA, but a late drift cannot erase the other measurements.
-        // Aggregate segment drift makes attribution provisional, not unsafe
-        // by itself. Keep collecting diagnostics while guards pass.
-        const char* metricNames[] = {"sm_read", "tma_read", "sm_write"};
-        bool consistent = stablePair(afterB, pairedAnchor, size) &&
-                          !externalGrowth(beforeB, pairedAnchor);
-        bool metricConsistent[] = {true, true, true};
-        unsigned measured[] = {0, 0, 0};
-        // The original allocation anchor remains authoritative throughout.
-        // Do not silently re-anchor after migration and certify later samples.
-        auto checkPair = [&](const Segments& state, int m, const char* phase) {
-            if (externalGrowth(pairedAnchor, state))
-                throw std::runtime_error("External GPU accounting jump during paired measurement");
-            if (!stablePair(pairedAnchor, state, size)) {
-                consistent = false;
-                metricConsistent[m] = false;
-                log.row("pair_accounting_changed", held, size, metricNames[m], -1, -1,
-                        std::string("aggregate_counter_drift;phase=") + phase +
-                        ";remaining_measurements_are_diagnostic");
-            }
+        // A shared cushion avoids hovering at the dedicated boundary.
+        // This is aggregate process Shared above the pre-filler anchor,
+        // measured with B absent. It is not individual filler residency.
+        constexpr U64 sharedTarget = 2*GiB;
+        constexpr U64 sharedLowWater = GiB;
+        constexpr U64 refillStep = 512*MiB;
+        constexpr unsigned maxAttempts = 3; // initial + two retries per metric
+        auto sharedExtra = [&](const Segments& state) {
+            return subtract(state.shared, anchor.shared);
         };
-        if (!consistent)
-            for (auto& valid : metricConsistent) valid = false;
-        for (int round = 0; round < 2; ++round) {
-            for (int j = 0; j < 3; ++j) {
-                const int m = round == 0 ? j : 2-j;
-                for (int k = 0; k < 2; ++k) {
-                    const bool isA = round == 0 ? k == 0 : k == 1;
-                    const char* phase = isA ?
-                        (round == 0 ? "a_paired_round_1" : "a_paired_round_2") :
-                        (round == 0 ? "b_paired_round_1" : "b_paired_round_2");
-                    const auto current = log.row("pair_preflight", held, size, metricNames[m], -1, -1, phase);
-                    checkPair(current, m, phase);
-                    // Once drift has occurred, later measurements remain
-                    // provisional even if counters return to the old anchor.
-                    if (!consistent) metricConsistent[m] = false;
-                    const auto observed = measure(log, phase, held, isA ? *a : *b, scratch, pct, m);
-                    ++measured[m];
-                    checkPair(observed.before, m, phase);
-                    checkPair(observed.after, m, phase);
-                    log.row("pair_sample_status", held, size, metricNames[m], -1, -1,
-                            std::string("phase=") + phase +
-                            (metricConsistent[m] ? ";anchor_consistent" : ";provisional_accounting_drift"));
+        auto fillTo = [&](U64 target) {
+            std::string stop = "requested_cap";
+            for (;;) {
+                const auto current = log.row("pressure_check", held, 0);
+                if (externalGrowth(snapshot, current))
+                    throw std::runtime_error("External GPU accounting jump before pressure allocation");
+                snapshot = current;
+                const U64 extra = sharedExtra(current);
+                if (extra >= target) { stop = "shared_cushion_target_reached"; break; }
+                if (held >= requested) break;
+                U64 step = 256*MiB;
+                if (extra >= 128*MiB) {
+                    // Once spillover is observed, fill in meaningful chunks.
+                    step = refillStep;
+                } else if (reportedTotal && current.adapterDedicated) {
+                    const U64 gap = subtract(*reportedTotal, *current.adapterDedicated);
+                    step = gap > 8*GiB ? GiB : gap > 2*GiB ? 256*MiB : 64*MiB;
                 }
+                const auto memory = systemMemory();
+                // Smaller steps before crossing the boundary. After crossing,
+                // the actual projected budget decides, not an 88% step clamp.
+                if (extra < 128*MiB && pct > normalCeilingPct) {
+                    if (atLeastCommitBps(memory.commit, memory.limit, 8800))
+                        step = (std::min)(step, 64*MiB);
+                    else if (atLeastCommitBps(memory.commit, memory.limit, 8000))
+                        step = (std::min)(step, 256*MiB);
+                }
+                U64 chunk = (std::min)(step, requested-held);
+                if (extra >= 128*MiB)
+                    chunk = (std::min)(chunk, (std::max)(64*MiB, target-extra));
+                auto reason = guard(memory, chunk + measurementReserve, pressurePct);
+                while (!reason.empty() && chunk > 64*MiB) {
+                    chunk = (std::min)(chunk > 256*MiB ? 256*MiB : 64*MiB, requested-held);
+                    reason = guard(memory, chunk + measurementReserve, pressurePct);
+                }
+                if (!reason.empty()) {
+                    stop = reason + ";" + budgetDetails(memory, chunk + measurementReserve, pressurePct);
+                    break;
+                }
+                const auto fresh = systemMemory();
+                reason = guard(fresh, chunk + measurementReserve, pressurePct);
+                if (!reason.empty()) {
+                    stop = reason + ";" + budgetDetails(fresh, chunk + measurementReserve, pressurePct);
+                    break;
+                }
+                // Allocation or CUDA failures are not ordinary placement drift.
+                // Let RAII unwind on failures instead of retrying allocations.
+                filler.push_back(std::make_unique<ProbeBuffer>(chunk, primary.ctx));
+                held += chunk;
+                requireBudget(0, pressurePct);
+                const auto now = log.row("pressure", held, chunk);
+                requireBudget(0, pressurePct);
+                if (externalGrowth(current, now))
+                    throw std::runtime_error("External GPU accounting jump after pressure allocation");
+                snapshot = now;
             }
-        }
+            log.row("shared_cushion_status", held, 0, "", -1, -1,
+                    "target_mib=" + std::to_string(target/MiB) +
+                    ";observed_extra_shared_mib=" + std::to_string(sharedExtra(snapshot)/MiB) +
+                    ";stop=" + stop);
+        };
+        fillTo(sharedTarget);
+        const char* metricNames[] = {"sm_read", "tma_read", "sm_write"};
+        bool allMetrics = true;
         for (int m = 0; m < 3; ++m) {
+            bool accepted = false;
+            bool forceRefill = false;
+            for (unsigned attempt = 1; attempt <= maxAttempts && !accepted; ++attempt) {
+                const auto current = log.row("pair_attempt_preflight", held, size, metricNames[m], -1, -1,
+                                             "attempt=" + std::to_string(attempt));
+                if (externalGrowth(snapshot, current))
+                    throw std::runtime_error("External GPU accounting jump between paired attempts");
+                snapshot = current;
+                const U64 extra = sharedExtra(current);
+                if (extra < sharedLowWater || forceRefill) {
+                    // Refill only with B released. If B was not shared,
+                    // attempt another 512 MiB beyond the current cushion.
+                    const U64 goal = forceRefill ?
+                        (std::max)(sharedTarget, extra + refillStep) : sharedTarget;
+                    fillTo(goal);
+                }
+                forceRefill = false;
+                const auto budget = systemMemory();
+                auto reason = guard(budget, measurementReserve, pct);
+                if (!reason.empty()) {
+                    log.row("pair_metric_status", held, size, metricNames[m], -1, -1,
+                            "blocked_by_guard;" + reason + ";" + budgetDetails(budget, measurementReserve, pct));
+                    break;
+                }
+                const std::string attemptNote = "attempt=" + std::to_string(attempt);
+                const auto beforeB = log.row("before_b", held, size, metricNames[m], -1, -1, attemptNote);
+                if (externalGrowth(snapshot, beforeB))
+                    throw std::runtime_error("External GPU accounting jump before B allocation");
+                requireBudget(measurementReserve, pct);
+                auto b = std::make_unique<ProbeBuffer>(size, primary.ctx);
+                requireBudget(0, pct);
+                const auto afterB = log.row("after_b", held, size, metricNames[m], -1, -1, attemptNote);
+                const auto bEvidence = evidence(beforeB, afterB, size);
+                if (externalGrowth(beforeB, afterB))
+                    throw std::runtime_error("External GPU accounting jump during B allocation");
+                const auto pairedAnchor = log.row("b_allocation_evidence", held, size, metricNames[m], -1, -1,
+                    attemptNote + ";" + uma::name(bEvidence));
+                if (externalGrowth(afterB, pairedAnchor))
+                    throw std::runtime_error("External GPU accounting jump after B allocation");
+                bool consistent = bEvidence == uma::Evidence::SharedDominant &&
+                                  stablePair(afterB, pairedAnchor, size);
+                unsigned measured = 0;
+                auto checkPair = [&](const Segments& state) {
+                    if (externalGrowth(pairedAnchor, state))
+                        throw std::runtime_error("External GPU accounting jump during paired measurement");
+                    return stablePair(pairedAnchor, state, size);
+                };
+                if (bEvidence == uma::Evidence::SharedDominant) {
+                    for (int k = 0; k < 4; ++k) {
+                        const bool isA = k == 0 || k == 3;
+                        const char* phase = isA ? (k == 0 ? "a_paired_round_1" : "a_paired_round_2")
+                                                : (k == 1 ? "b_paired_round_1" : "b_paired_round_2");
+                        const auto pre = log.row("pair_preflight", held, size, metricNames[m], -1, -1,
+                                                 attemptNote + ";phase=" + phase);
+                        if (!checkPair(pre)) consistent = false;
+                        // Earlier attempts restart on drift. Last attempt
+                        // collects the rest as explicitly provisional data.
+                        if (!consistent && attempt < maxAttempts) break;
+                        const auto observed = measure(log, phase, held, isA ? *a : *b, scratch, pct, m);
+                        ++measured;
+                        const bool beforeStable = checkPair(observed.before);
+                        const bool afterStable = checkPair(observed.after);
+                        if (!beforeStable || !afterStable) consistent = false;
+                        log.row("pair_sample_status", held, size, metricNames[m], -1, -1,
+                            attemptNote + ";phase=" + phase +
+                            (consistent ? ";anchor_consistent" : ";provisional_accounting_drift"));
+                        if (!consistent && attempt < maxAttempts) break;
+                    }
+                }
+                const auto beforeReleaseB = log.row("before_b_release", held, size, metricNames[m], -1, -1, attemptNote);
+                const bool releaseAnchorStable = checkPair(beforeReleaseB);
+                b.reset();
+                const auto afterReleaseB = log.row("after_b_release", held, size, metricNames[m], -1, -1, attemptNote);
+                if (externalGrowth(beforeReleaseB, afterReleaseB))
+                    throw std::runtime_error("External GPU accounting jump during B release");
+                const auto bRelease = evidence(afterReleaseB, beforeReleaseB, size);
+                log.row("b_release_evidence", held, size, metricNames[m], -1, -1,
+                        attemptNote + ";" + uma::name(bRelease));
+                snapshot = afterReleaseB;
+                accepted = consistent && releaseAnchorStable && measured == 4 &&
+                           bRelease == uma::Evidence::SharedDominant;
+                log.row("pair_attempt_status", held, size, metricNames[m], -1, -1,
+                    attemptNote + ";samples=" + std::to_string(measured) +
+                    (accepted ? ";accepted_pending_a_release" : ";provisional_or_unclassified"));
+                // Don't grow pressure merely because of a small aggregate
+                // drift if the cushion is still adequate. Revalidate fresh B.
+                forceRefill = bEvidence != uma::Evidence::SharedDominant ||
+                              bRelease != uma::Evidence::SharedDominant;
+            }
+            allMetrics = allMetrics && accepted;
             log.row("pair_metric_status", held, size, metricNames[m], -1, -1,
-                    std::string("samples=") + std::to_string(measured[m]) +
-                    (metricConsistent[m] && measured[m] == 4 ?
-                     ";anchor_consistent_pending_release" : ";provisional_accounting_drift"));
+                    accepted ? "accepted_pending_a_release" : "inconclusive");
         }
-        auto beforeReleaseB = log.row("before_b_release", held, size);
-        consistent = consistent && stablePair(pairedAnchor, beforeReleaseB, size) &&
-                     !externalGrowth(pairedAnchor, beforeReleaseB);
-        b.reset();
-        auto afterReleaseB = log.row("after_b_release", held, size);
-        auto bRelease = evidence(afterReleaseB, beforeReleaseB, size);
-        log.row("b_release_evidence", held, size, "", -1, -1, uma::name(bRelease));
         filler.clear();
         log.row("after_pressure_release", 0, size);
         for (int m = 0; m < 3; ++m) measure(log, "a_recovery", 0, *a, scratch, pct, m);
@@ -1543,7 +1566,7 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
         auto afterReleaseA = log.row("after_a_release", 0, size);
         auto aRelease = evidence(afterReleaseA, beforeReleaseA, size);
         log.row("a_release_evidence", 0, size, "", -1, -1, uma::name(aRelease));
-        if (!consistent || bRelease != uma::Evidence::SharedDominant || aRelease != uma::Evidence::DedicatedDominant) {
+        if (!allMetrics || aRelease != uma::Evidence::DedicatedDominant) {
             log.row("spillover_inconclusive", 0, 0, "", -1, -1, "pair_drift_or_release_mismatch");
             return 2;
         }
