@@ -915,6 +915,7 @@ int main(int argc, char **argv) {
     std::string umaCsv;
     std::uint64_t umaPressureMiB = 0;
     std::uint32_t umaCommitLimit = 80;
+    std::uint32_t umaCpuThreads = 0;
     bool umaDirect = false, umaDirectTma = false, umaGrowPagefile = false;
     program.add_argument("--uma-direct")
         .help("Compare direct device and mapped Shared allocations (no pressure; requires --uma-compare)")
@@ -925,6 +926,9 @@ int main(int argc, char **argv) {
     program.add_argument("--uma-grow-pagefile")
         .help("Opt-in independent bounded pagefile growth before warm-up if needed; requires nonzero UMA pressure")
         .flag().store_into(umaGrowPagefile);
+    program.add_argument("--uma-cpu-contention")
+        .help("Compare GPU bandwidth with and without 1..8 CPU copy workers; requires --uma-compare, no pressure/direct/growth, commit <=85")
+        .default_value(std::uint32_t{0}).scan<'u', std::uint32_t>().store_into(umaCpuThreads);
     program.add_argument("--uma-compare")
         .help("Experimental RTX Spark allocation-order comparison; write CSV to PATH (opt-in)")
         .metavar("PATH").default_value(std::string{}).store_into(umaCsv);
@@ -1073,14 +1077,16 @@ int main(int argc, char **argv) {
     gSettings.bufferSizeUserOverride = program.is_used("--bufferSize");
 #if defined(_WIN32) && !defined(MULTINODE)
     const bool umaRequested = program.is_used("--uma-compare");
-    if ((!umaRequested && (program.is_used("--uma-pressure-mib") || program.is_used("--uma-commit-limit") || umaDirect || umaDirectTma || umaGrowPagefile)) ||
+    if ((!umaRequested && (program.is_used("--uma-pressure-mib") || program.is_used("--uma-commit-limit") || program.is_used("--uma-cpu-contention") || umaDirect || umaDirectTma || umaGrowPagefile)) ||
+        (program.is_used("--uma-cpu-contention") && (!umaCpuThreads || umaCpuThreads > 8 ||
+            umaPressureMiB || umaDirect || umaDirectTma || umaGrowPagefile || umaCommitLimit > 85)) ||
         (umaDirectTma && !umaDirect) || (umaDirect && umaPressureMiB != 0) ||
         (umaGrowPagefile && (umaDirect || !umaPressureMiB || umaCommitLimit != 85)) ||
         (umaRequested && (umaCsv.empty() || printVersion || program.get<bool>("--list") ||
                           program.is_used("--testcase") || program.is_used("--testcasePrefixes") ||
                           !pairUuids.empty() || gSettings.outputFormat != "text" || legacyJson ||
                           program.get<bool>("--force-le-variant") || gSettings.useHugePages))) {
-        output->recordError("UMA requires --uma-compare PATH and cannot be combined with testcase selection, JSON/perf output, LE, huge pages, pair, version or list. --uma-grow-pagefile requires nonzero pressure, --uma-commit-limit 85, and no --uma-direct.");
+        output->recordError("UMA requires --uma-compare PATH and cannot be combined with testcase selection, JSON/perf output, LE, huge pages, pair, version or list. --uma-grow-pagefile requires nonzero pressure, --uma-commit-limit 85, and no --uma-direct. --uma-cpu-contention requires 1..8 workers, no pressure/direct/growth, commit <=85.");
         output->print();
         return 1;
     }
@@ -1304,7 +1310,7 @@ int main(int argc, char **argv) {
     // cudaMalloc sanity check or preload kernels before its startup gate.
     if (umaRequested) {
         const int result = runUmaCompare(umaCsv, gSettings.bufferSizeMiB,
-                                         umaPressureMiB, umaCommitLimit, umaDirect, umaDirectTma, umaGrowPagefile,
+                                         umaPressureMiB, umaCommitLimit, umaDirect, umaDirectTma, umaGrowPagefile, umaCpuThreads,
                                          []() { preloadKernels(deviceCount); });
         for (auto testcase : testcases) delete testcase;
         env->finalize();

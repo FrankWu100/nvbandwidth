@@ -415,3 +415,45 @@ Build and Windows ARM64 hardware validation are pending.
 ```bat
 build-arm64-uma\nvbandwidth.exe --uma-compare uma-spillover-v26-92.csv -b 128 -i 5 --uma-pressure-mib 65536 --uma-commit-limit 92
 ```
+
+
+## v2.7: CPU/GPU bandwidth contention, independent of spillover pressure
+
+Run CPU-copy contention without allocating GPU filler or intentionally
+inducing paging. Explicit --uma-cpu-contention accepts 1..8 workers; it
+requires --uma-compare, zero pressure, no direct/growth mode, and commit
+ceiling <=85. Existing v2.6 spillover and growth workflows are unchanged.
+Each worker has two touched 64 MiB ordinary host buffers, kept allocated
+through idle and loaded rounds, for 128 MiB/worker (1 GiB maximum). Workers
+copy sequential 4 MiB chunks and reverse source/destination on full passes;
+no affinity, priorities, process shutdowns or OS memory setting changes.
+Normal OS scheduling and cache behavior apply. The guard includes the CPU
+buffer footprint before startup and allocation; physical and commit
+reserves remain 8 GiB, CUDA reserve 2 GiB. Abort on guard or accounting drift.
+
+One GPU device allocation is classified from process WDDM deltas as
+DedicatedDominant or SharedDominant; reject mixed/unknown. No filler is
+used to force either placement. Warm GPU SM read, TMA read, SM write first.
+For each metric measure idle / copy / copy / idle using the same buffer.
+Worker start waits until every worker has completed an initial full pass;
+workers run during the upstream doMemcpy call and are joined afterwards,
+including on exceptions. Record logical copy bytes (read plus write), copy
+payload GB/s (half logical traffic), and wall seconds over that call, not
+GPU event duration or measured physical DRAM traffic. CPU rates include
+GPU setup/verification inside doMemcpy and have 4 MiB chunk granularity.
+A/B GPU timing is the existing verified upstream benchmark; CPU traffic
+may not coincide uniformly with every timed kernel. No CPU-only baseline,
+read-only/write-only CPU workload, forced paging, pointer residency proof,
+or completed hardware bandwidth result is claimed here. Idle means no
+added test workers, not an otherwise idle system. Compare identical GPU
+allocation classifications and inspect background paging/GPU utilization.
+
+```bat
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-cpu-copy-1.csv -b 256 -i 5 --uma-cpu-contention 1 --uma-commit-limit 85
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-cpu-copy-4.csv -b 256 -i 5 --uma-cpu-contention 4 --uma-commit-limit 85
+build-arm64-uma\nvbandwidth.exe --uma-compare uma-cpu-copy-8.csv -b 256 -i 5 --uma-cpu-contention 8 --uma-commit-limit 85
+```
+
+Windows ARM64 compile and hardware measurements remain pending. At the
+v2.6 observed 98–99% system commit, the test must refuse to allocate;
+this mode does not bypass the guard or solve that system condition.

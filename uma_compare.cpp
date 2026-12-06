@@ -42,6 +42,12 @@ constexpr U64 cudaReserve = 2 * GiB;
 // Space for verification scratch, driver overhead and the next measurement.
 constexpr U64 margin = 256 * MiB;
 constexpr unsigned growthCeilingPct = 92;
+constexpr unsigned maxCpuCopyThreads = 8;
+constexpr U64 cpuCopyBufferBytes = 64*MiB;
+constexpr U64 cpuCopyChunkBytes = 4*MiB;
+constexpr U64 cpuCopyFootprint(unsigned threads) { return 2*cpuCopyBufferBytes*threads; }
+static_assert(cpuCopyFootprint(8) == GiB);
+static_assert(cpuCopyBufferBytes % cpuCopyChunkBytes == 0);
 constexpr unsigned normalCeilingPct = 85;
 constexpr unsigned spilloverDiagnosticCeilingPct = 92;
 constexpr bool validCommitCeiling(unsigned pct, U64 pressureMiB,
@@ -883,9 +889,82 @@ GrowthResult growCommitCapacity(Recorder& log, CUcontext ctx, U64 cap) {
     return {grown, observed};
 }
 
+
+// Fixed, touched host buffers stay allocated for both idle and loaded rounds.
+// Copy traffic is logical bytes (source read + destination write), not a
+// hardware DRAM counter; cache/write-allocate effects are not measured here.
+class CpuCopyLoad {
+    struct Buffers {
+        std::vector<unsigned char> a, b;
+        Buffers() : a(static_cast<size_t>(cpuCopyBufferBytes), 0x35),
+                    b(static_cast<size_t>(cpuCopyBufferBytes), 0xa7) {}
+    };
+    std::vector<Buffers> buffers_;
+    std::vector<std::thread> workers_;
+    std::atomic<bool> stop_{true};
+    std::atomic<unsigned> ready_{0};
+    std::atomic<U64> bytes_{0};
+public:
+    explicit CpuCopyLoad(unsigned count) {
+        buffers_.reserve(count);
+        workers_.reserve(count);
+        for (unsigned i = 0; i < count; ++i) buffers_.emplace_back();
+    }
+    ~CpuCopyLoad() { stop(); }
+    CpuCopyLoad(const CpuCopyLoad&) = delete;
+    unsigned count() const { return static_cast<unsigned>(buffers_.size()); }
+    U64 bytes() const { return bytes_.load(std::memory_order_relaxed); }
+    void stop() noexcept {
+        stop_.store(true, std::memory_order_relaxed);
+        for (auto& t : workers_) if (t.joinable()) t.join();
+        workers_.clear();
+    }
+    void start() {
+        stop();
+        bytes_.store(0, std::memory_order_relaxed);
+        ready_.store(0, std::memory_order_relaxed);
+        stop_.store(false, std::memory_order_relaxed);
+        try {
+            for (auto& buffers : buffers_) {
+                auto* pair = &buffers;
+                workers_.emplace_back([this, pair] {
+                    auto* src = pair->a.data();
+                    auto* dst = pair->b.data();
+                    // Volatile function pointer prevents eliding repeated copies.
+                    using Copy = void* (*)(void*, const void*, size_t);
+                    Copy volatile copy = &std::memcpy;
+                    bool announced = false;
+                    while (!stop_.load(std::memory_order_relaxed)) {
+                        for (U64 off = 0; off < cpuCopyBufferBytes; off += cpuCopyChunkBytes) {
+                            if (stop_.load(std::memory_order_relaxed)) return;
+                            copy(dst + off, src + off, static_cast<size_t>(cpuCopyChunkBytes));
+                            bytes_.fetch_add(2*cpuCopyChunkBytes, std::memory_order_relaxed);
+                        }
+                        std::swap(src, dst);
+                        if (!announced) {
+                            ready_.fetch_add(1, std::memory_order_release);
+                            announced = true;
+                        }
+                    }
+                });
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (ready_.load(std::memory_order_acquire) != count()) {
+                if (std::chrono::steady_clock::now() >= deadline)
+                    throw std::runtime_error("CPU copy workers did not complete initial passes");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        } catch (...) { stop(); throw; }
+    }
+};
+struct CopyWindow {
+    U64 logicalBytes = 0;
+    double seconds = 0;
+};
+
 struct MeasurementSegments { Segments before, after; };
 MeasurementSegments measure(Recorder& log, const char* phase, U64 pressure, ProbeBuffer& b, ProbeBuffer& scratch,
-             unsigned pct, int metric) {
+             unsigned pct, int metric, CpuCopyLoad* load = nullptr) {
     const char* name = metric == 0 ? "sm_read" : metric == 1 ? "tma_read" : "sm_write";
     auto before = log.row(phase, pressure, b.getBufferSize(), name, -1, -1, "before");
     // Upstream device read initialization allocates a full-size pinned staging buffer.
@@ -901,22 +980,45 @@ MeasurementSegments measure(Recorder& log, const char* phase, U64 pressure, Prob
         else initiator = std::make_unique<MemcpyInitiatorSMWriteOnly>();
     }
     double bw = -1, cv = -1;
+    CopyWindow copyWindow;
     {
         // Upstream MemcpyOperation owns the initiator and computes median GB/s.
         MemcpyOperation op(gSettings.loopCount, initiator.release());
-        bw = metric == 2 ? op.doMemcpy(scratch, b) : op.doMemcpy(b, scratch);
-        cv = op.worstCoefficientOfVariation();
+        if (load) load->start();
+        try {
+            requireBudget(b.getBufferSize() + margin, pct);
+            const auto begin = std::chrono::steady_clock::now();
+            const U64 bytesBefore = load ? load->bytes() : 0;
+            bw = metric == 2 ? op.doMemcpy(scratch, b) : op.doMemcpy(b, scratch);
+            const U64 bytesAfter = load ? load->bytes() : 0;
+            copyWindow.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
+            copyWindow.logicalBytes = bytesAfter - bytesBefore;
+            if (load) load->stop();
+            cv = op.worstCoefficientOfVariation();
+        } catch (...) { if (load) load->stop(); throw; }
     }
     auto reason = guard(systemMemory(), 0, pct);
     if (!std::isfinite(bw) || bw <= 0) throw std::runtime_error("Invalid upstream bandwidth result");
-    auto after = log.row(phase, pressure, b.getBufferSize(), name, bw, cv, reason.empty() ? "after" : "guard_" + reason);
+    std::string note = reason.empty() ? "after" : "guard_" + reason;
+    if (load) {
+        std::ostringstream copyNote;
+        copyNote << ";cpu_copy_threads=" << load->count()
+                 << ";cpu_copy_logical_bytes=" << copyWindow.logicalBytes
+                 << ";operation_wall_seconds=" << copyWindow.seconds
+                 << ";cpu_copy_logical_gbs="
+                 << (copyWindow.seconds > 0 ? double(copyWindow.logicalBytes)/copyWindow.seconds/1e9 : 0)
+                 << ";cpu_copy_payload_gbs="
+                 << (copyWindow.seconds > 0 ? double(copyWindow.logicalBytes)/copyWindow.seconds/2e9 : 0);
+        note += copyNote.str();
+    }
+    auto after = log.row(phase, pressure, b.getBufferSize(), name, bw, cv, note);
     if (!reason.empty()) throw std::runtime_error("Guard after measurement: " + reason);
     requireBudget(0, pct);
     return {before, after};
 }
 }
 
-int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressureMiB, std::uint32_t pct, bool direct, bool directTma, bool growPagefile, void (*prepareKernels)()) {
+int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressureMiB, std::uint32_t pct, bool direct, bool directTma, bool growPagefile, std::uint32_t cpuThreads, void (*prepareKernels)()) {
     // Hard caps: no default pressure; explicit user cap, small chunks and no policy escalation.
     if (bufferMiB < 64 || bufferMiB > 1024 || pressureMiB > 65536 || !validCommitCeiling(pct, pressureMiB, direct, growPagefile) ||
         gSettings.averageLoopCount < 1 || gSettings.averageLoopCount > 10 ||
@@ -930,6 +1032,11 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
     }
     if (growPagefile && (direct || !pressureMiB || pct != 85)) {
         std::cerr << "Pagefile-growth mode requires explicit nonzero pressure, commit limit 85, and no direct mode.\n";
+        return 1;
+    }
+    if (cpuThreads > maxCpuCopyThreads ||
+        (cpuThreads && (pressureMiB || direct || directTma || growPagefile || pct > normalCeilingPct))) {
+        std::cerr << "CPU contention requires 1..8 workers, no pressure/direct/growth and commit <=85.\n";
         return 1;
     }
     if (deviceCount != 1 || gSettings.bounceBufferConfComputeEnabled) {
@@ -965,7 +1072,7 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
         // Reserve the known warm-up/staging costs before the runtime loads
         // kernels. Growth mode may start its separate untimed stage earlier.
         const U64 startupRequired = growPagefile ? margin + 4*MiB :
-            2*size + margin + 1664*MiB + 4*MiB;
+            2*size + margin + 1664*MiB + 4*MiB + cpuCopyFootprint(cpuThreads);
         if (!waitForStartup(csv, dev, startupRequired, startupPct, allowWait, runStart)) {
             std::cerr << "UMA startup blocked; no benchmark buffers allocated. CSV: " << csvPath << '\n';
             return 2;
@@ -1013,7 +1120,7 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             const U64 required = target + warmupReserve + 2*size + margin;
             if (initialCommitBudget < required ||
                 !guard(preflight, warmupReserve + 2*size + margin, pct).empty()) {
-                std::cerr << "UMA v2.6: independent pagefile growth before warm-up.\n";
+                std::cerr << "UMA v2.7: independent pagefile growth before warm-up.\n";
                 const auto growth = growCommitCapacity(log, primary.ctx, pressureMiB*MiB);
                 if (!growth.grown) {
                     log.row(growth.spilloverEvidence ? "spillover_observed_bandwidth_not_measured" :
@@ -1025,6 +1132,58 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             } else {
                 log.row("pagefile_growth_skipped", 0, 0, "", -1, -1, "ordinary_commit_budget_sufficient_estimate");
             }
+        }
+        if (cpuThreads) {
+            std::cerr << "UMA v2.7 CPU/GPU copy contention experiment (no spillover filler).\n";
+            int major = 0;
+            checkCuda(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "COMPUTE_CAPABILITY_MAJOR");
+            if (major < 9) throw std::runtime_error("CPU contention TMA requires compute capability >= 9");
+            // Fixed host buffers must fit before allocation; they stay resident
+            // in the sense of being touched, but Windows may still page them.
+            requireBudget(cpuCopyFootprint(cpuThreads) + 2*size + 1664*MiB + margin, pct);
+            CpuCopyLoad load(cpuThreads);
+            requireBudget(2*64*MiB + 1280*MiB + margin, pct);
+            {
+                ProbeBuffer warm(64*MiB, primary.ctx);
+                for (int m = 0; m < 3; ++m) measure(log, "cpu_contention_warmup", 0, warm, scratch, pct, m);
+            }
+            requireBudget(2*size + margin, pct);
+            const auto before = log.row("cpu_contention_before_alloc", 0, size);
+            ProbeBuffer buffer(size, primary.ctx);
+            requireBudget(0, pct);
+            const auto after = log.row("cpu_contention_after_alloc", 0, size);
+            const auto placement = evidence(before, after, size);
+            log.row("cpu_contention_allocation_evidence", 0, size, "", -1, -1,
+                std::string(uma::name(placement)) + ";cpu_copy_threads=" + std::to_string(cpuThreads) +
+                ";host_buffer_mib=" + std::to_string(cpuCopyFootprint(cpuThreads)/MiB));
+            if (placement != uma::Evidence::DedicatedDominant && placement != uma::Evidence::SharedDominant) {
+                log.row("cpu_contention_inconclusive", 0, size, "", -1, -1, "allocation_not_classified");
+                return 2;
+            }
+            bool consistent = !externalGrowth(before, after);
+            for (int m = 0; m < 3 && consistent; ++m) {
+                for (int k = 0; k < 4; ++k) {
+                    const bool loaded = k == 1 || k == 2;
+                    const char* phase = k == 0 ? "cpu_idle_round_1" : k == 1 ? "cpu_copy_round_1" :
+                                        k == 2 ? "cpu_copy_round_2" : "cpu_idle_round_2";
+                    auto current = log.row("cpu_contention_pair_preflight", 0, size, "", -1, -1, phase);
+                    if (!stablePair(after, current, size) || externalGrowth(after, current)) {
+                        consistent = false; break;
+                    }
+                    const auto observed = measure(log, phase, 0, buffer, scratch, pct, m, loaded ? &load : nullptr);
+                    if (!stablePair(after, observed.before, size) ||
+                        !stablePair(after, observed.after, size) ||
+                        externalGrowth(after, observed.before) ||
+                        externalGrowth(after, observed.after)) {
+                        consistent = false; break;
+                    }
+                }
+            }
+            log.row(consistent ? "cpu_contention_measurements_complete" : "cpu_contention_inconclusive",
+                    0, size, "", -1, -1, "same_buffer_abba;aggregate_counter_check_not_residency_proof");
+            if (!consistent) return 2;
+            std::cerr << "CPU contention measurements complete; compare paired GPU bandwidth and CPU copy operation-window throughput. CSV: " << csvPath << '\n';
+            return 0;
         }
         if (direct) {
             std::cerr << "UMA v2 direct allocation comparison (no pressure).\n";
@@ -1083,7 +1242,7 @@ int runUmaCompare(const std::string& requestedCsvPath, U64 bufferMiB, U64 pressu
             return 0;
         }
         // Warm all device operations before any placement snapshot.
-        std::cerr << "UMA v2.6 GPU-exclusive spillover experiment.\n";
+        std::cerr << "UMA v2.7 GPU-exclusive spillover experiment.\n";
         int major = 0;
         checkCuda(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "COMPUTE_CAPABILITY_MAJOR");
         if (major < 9) throw std::runtime_error("Spillover TMA requires compute capability >= 9");
